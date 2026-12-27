@@ -21,20 +21,57 @@ const BACKUPS_DIR = path.join(ROOT, 'backups');
 const DATA_DIR = path.join(ROOT, 'data');
 [SERVERS_DIR, BACKUPS_DIR, DATA_DIR].forEach(d => fs.mkdirSync(d, { recursive: true }));
 
+const SERVER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const COIN_COOLDOWN_MS = 10 * 1000;
+const COIN_PER_CLAIM = 1;
+const COIN_MAX_PER_DAY = 10;
+
+const ADMIN_USERS = new Set(
+  (process.env.ADMIN_USERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+);
+
+const PLANS = {
+  10:  { name: 'Starter',   cpu: 30,  memory: '256 MiB', storage: '1 GiB',  memoryMB: 256,  storageMB: 1024, color: '#58a6ff' },
+  20:  { name: 'Double',    cpu: 60,  memory: '512 MiB', storage: '2 GiB',  memoryMB: 512,  storageMB: 2048, color: '#bc8cff' },
+  40:  { name: 'Advanced',  cpu: 100, memory: '1 GiB',   storage: '5 GiB',  memoryMB: 1024, storageMB: 5120, color: '#3fb950' },
+  80:  { name: 'Pro',       cpu: 150, memory: '2 GiB',   storage: '10 GiB', memoryMB: 2048, storageMB: 10240, color: '#fbbf24' },
+  160: { name: 'Ultra',     cpu: 200, memory: '4 GiB',   storage: '20 GiB', memoryMB: 4096, storageMB: 20480, color: '#f85149' }
+};
+
+// ============================================================
+//  PYTHON DETECTION — ưu tiên 3.12+ trên mọi OS
+// ============================================================
 function detectPython() {
   const candidates = process.platform === 'win32'
-    ? ['python', 'py', 'python3']
-    : ['python3', 'python'];
+    ? ['python', 'py', 'python3', 'python3.12', 'python3.13']
+    : ['python3.12', 'python3.13', 'python3', 'python'];
+  // 1) thử biến môi trường
+  if (process.env.PYTHON) {
+    try {
+      const v = execSync(`"${process.env.PYTHON}" --version`, { stdio: 'pipe' }).toString().trim();
+      if (v.toLowerCase().includes('python')) return process.env.PYTHON;
+    } catch {}
+  }
+  // 2) thử danh sách
   for (const c of candidates) {
     try {
-      const v = execSync(`${c} --version`, { stdio: 'pipe' }).toString().trim();
-      if (v.toLowerCase().includes('python')) return c;
+      const cmd = c === 'py' ? 'py -3 --version' : `"${c}" --version`;
+      const v = execSync(cmd, { stdio: 'pipe' }).toString().trim();
+      if (v.toLowerCase().includes('python')) {
+        return c === 'py' ? 'py -3' : c;
+      }
     } catch {}
   }
   return null;
 }
-const PY = process.env.PYTHON || detectPython();
+const PY = detectPython();
 const NODE_BIN = process.env.NODE_BIN || 'node';
+
+let PY_VERSION = '';
+if (PY) {
+  try { PY_VERSION = execSync(`${PY} --version`, { stdio: 'pipe' }).toString().trim(); } catch {}
+}
+
 let DOCKER = false;
 try {
   execSync('docker --version', { stdio: 'ignore' });
@@ -42,102 +79,183 @@ try {
   DOCKER = true;
 } catch { DOCKER = false; }
 
-console.log(`Python: ${PY || '❌ NOT FOUND'} | Node: ${NODE_BIN} | Docker: ${DOCKER}`);
+console.log(`Python: ${PY || '❌ NOT FOUND'} | Version: ${PY_VERSION || 'n/a'} | Node: ${NODE_BIN} | Docker: ${DOCKER}`);
 
 app.use(express.json({ limit: '100mb' }));
 
 // ============================================================
-//  PING / KEEP-ALIVE (giữ web Render không ngủ)
+//  PING / KEEP-ALIVE
 // ============================================================
 app.get('/api/ping', (req, res) => {
   res.json({
-    ok: true,
-    time: Date.now(),
-    uptime: Math.floor(process.uptime()),
+    ok: true, time: Date.now(), uptime: Math.floor(process.uptime()),
     serversRunning: Array.from(running.keys()).length,
+    python: PY, pythonVersion: PY_VERSION, docker: DOCKER
   });
 });
 
 if (process.env.RENDER || process.env.RENDER_EXTERNAL_URL) {
   const SELF_URL = process.env.RENDER_EXTERNAL_URL || `https://khang-bot.onrender.com`;
-  const INTERVAL = 10 * 60 * 1000;
   setInterval(async () => {
     try {
       const r = await fetch(SELF_URL + '/api/ping');
       console.log(`[KEEP-ALIVE] ping -> ${r.status} | ${new Date().toLocaleTimeString()}`);
-    } catch (e) {
-      console.log('[KEEP-ALIVE] lỗi ping:', e.message);
-    }
-  }, INTERVAL);
+    } catch (e) { console.log('[KEEP-ALIVE] lỗi ping:', e.message); }
+  }, 10 * 60 * 1000);
 }
 
 // ============================================================
 //  STORAGE
 // ============================================================
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
-function loadUsers() {
-  try {
-    const data = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
-    return data && typeof data === 'object' ? data : {};
-  } catch { return {}; }
-}
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+function loadUsers() { try { const data = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8')); return data && typeof data === 'object' ? data : {}; } catch { return {}; } }
 function saveUsers(u) { fs.writeFileSync(USERS_FILE, JSON.stringify(u, null, 2)); }
+function loadSessions() { try { const data = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')); return data && typeof data === 'object' ? data : {}; } catch { return {}; } }
+function saveSessions(s) { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2)); }
 function hashPw(pw, salt) { return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex'); }
-function makeToken() { return crypto.randomBytes(24).toString('hex'); }
-const TOKENS = new Map();
+function makeToken() { return crypto.randomBytes(32).toString('hex'); }
+const TOKENS = new Map(Object.entries(loadSessions()));
+
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+
+function isAdminUser(username) {
+  if (!username) return false;
+  if (ADMIN_USERS.has(username.toLowerCase())) return true;
+  const users = loadUsers();
+  const list = Object.keys(users);
+  if (list.length > 0 && list[0].toLowerCase() === username.toLowerCase()) return true;
+  return false;
+}
 
 function authReq(req, res, next) {
   const t = req.headers['x-auth-token'] || req.query.token;
   if (!t || !TOKENS.has(t)) return res.status(401).json({ error: 'unauthorized' });
   req.user = TOKENS.get(t);
+  req.token = t;
+  req.isAdmin = isAdminUser(req.user);
+  next();
+}
+function adminReq(req, res, next) {
+  if (!req.isAdmin) return res.status(403).json({ error: 'Chỉ Admin mới có quyền truy cập' });
   next();
 }
 
 app.post('/api/auth/register', (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password || username.length < 3 || password.length < 4)
-    return res.status(400).json({ error: 'username >=3, password >=4' });
+    return res.status(400).json({ error: 'Username >=3 ký tự, password >=4 ký tự' });
   const users = loadUsers();
-  if (users[username]) return res.status(400).json({ error: 'exists' });
+  if (users[username]) return res.status(400).json({ error: 'Tài khoản đã tồn tại' });
   const salt = crypto.randomBytes(8).toString('hex');
-  users[username] = { salt, pw: hashPw(password, salt), coins: 0, lastClaim: null, hostings: [] };
+  users[username] = { salt, pw: hashPw(password, salt), coins: 0, coinsToday: 0, lastCoinAt: 0, lastClaim: null, hostings: [], createdAt: Date.now() };
   saveUsers(users);
-  const token = makeToken(); TOKENS.set(token, username);
-  res.json({ token, username });
+  const token = makeToken(); TOKENS.set(token, username); saveSessions(Object.fromEntries(TOKENS));
+  res.json({ token, username, isAdmin: isAdminUser(username) });
 });
 
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body || {};
   const users = loadUsers();
   const u = users[username];
-  if (!u || u.pw !== hashPw(password, u.salt)) return res.status(400).json({ error: 'bad creds' });
-  const token = makeToken(); TOKENS.set(token, username);
-  res.json({ token, username });
+  if (!u || u.pw !== hashPw(password, u.salt)) return res.status(400).json({ error: 'Sai tài khoản hoặc mật khẩu' });
+  const token = makeToken(); TOKENS.set(token, username); saveSessions(Object.fromEntries(TOKENS));
+  res.json({ token, username, isAdmin: isAdminUser(username) });
 });
 
 app.get('/api/auth/me', authReq, (req, res) => {
   const users = loadUsers();
   const u = users[req.user];
-  res.json({ username: req.user, coins: u.coins, lastClaim: u.lastClaim, hostings: u.hostings || [] });
+  if (!u) return res.status(401).json({ error: 'no user' });
+  res.json({
+    username: req.user, isAdmin: req.isAdmin, coins: u.coins, coinsToday: u.coinsToday || 0,
+    lastCoinAt: u.lastCoinAt || 0, lastClaim: u.lastClaim, hostings: u.hostings || [], plans: PLANS,
+    python: PY, pythonVersion: PY_VERSION, docker: DOCKER
+  });
+});
+
+app.post('/api/auth/logout', authReq, (req, res) => {
+  TOKENS.delete(req.token); saveSessions(Object.fromEntries(TOKENS)); res.json({ ok: true });
 });
 
 app.post('/api/auth/claim', authReq, (req, res) => {
-  const users = loadUsers();
-  const u = users[req.user];
-  const today = new Date().toISOString().slice(0, 10);
-  if (u.lastClaim === today) return res.status(400).json({ error: 'already' });
-  u.coins += 10; u.lastClaim = today;
+  const users = loadUsers(); const u = users[req.user]; const today = todayStr(); const now = Date.now();
+  if (u.lastClaim !== today) { u.lastClaim = today; u.coinsToday = 0; }
+  if ((u.coinsToday || 0) >= COIN_MAX_PER_DAY)
+    return res.status(400).json({ error: 'max_today', message: 'Hôm nay đã nhặt đủ 10 xu. Mai quay lại nhé!' });
+  const waitMs = COIN_COOLDOWN_MS - (now - (u.lastCoinAt || 0));
+  if (waitMs > 0) return res.status(429).json({ error: 'cooldown', waitMs, message: `Đợi ${Math.ceil(waitMs/1000)} giây nữa mới nhặt tiếp!` });
+  u.coins += COIN_PER_CLAIM; u.coinsToday = (u.coinsToday || 0) + COIN_PER_CLAIM; u.lastCoinAt = now;
   saveUsers(users);
-  res.json({ coins: u.coins });
+  res.json({ coins: u.coins, coinsToday: u.coinsToday, lastCoinAt: u.lastCoinAt, maxToday: COIN_MAX_PER_DAY, cooldownMs: COIN_COOLDOWN_MS });
 });
 
 app.post('/api/auth/save', authReq, (req, res) => {
-  const users = loadUsers();
-  const u = users[req.user];
+  const users = loadUsers(); const u = users[req.user];
   if (typeof req.body.coins === 'number') u.coins = req.body.coins;
   if (Array.isArray(req.body.hostings)) u.hostings = req.body.hostings;
-  saveUsers(users);
-  res.json({ ok: true });
+  saveUsers(users); res.json({ ok: true });
+});
+
+// ============================================================
+//  ADMIN API
+// ============================================================
+app.get('/api/admin/overview', authReq, adminReq, (req, res) => {
+  const users = loadUsers(); const list = [];
+  let totalServers = 0, totalRunning = 0, totalCoins = 0;
+  for (const uname of Object.keys(users)) {
+    const u = users[uname]; const hs = Array.isArray(u.hostings) ? u.hostings : [];
+    totalServers += hs.length; totalCoins += (u.coins || 0);
+    for (const h of hs) {
+      const isRun = running.has(h.id); if (isRun) totalRunning++;
+      list.push({ owner: uname, isAdmin: isAdminUser(uname), id: h.id, name: h.name || 'Server', language: h.language, plan: h.plan, cpu: h.cpu, memory: h.memory, storage: h.storage, entry: h.entry, isRunning: isRun, createdAt: h.createdAt || 0, expiresAt: h.expiresAt || 0 });
+    }
+  }
+  res.json({
+    totalUsers: Object.keys(users).length, totalServers, totalRunning, totalCoins,
+    users: Object.keys(users).map(uname => ({ username: uname, coins: users[uname].coins || 0, servers: (users[uname].hostings || []).length, isAdmin: isAdminUser(uname), createdAt: users[uname].createdAt || 0 })),
+    servers: list
+  });
+});
+
+app.post('/api/admin/users/:username/coins', authReq, adminReq, (req, res) => {
+  const users = loadUsers(); const u = users[req.params.username];
+  if (!u) return res.status(404).json({ error: 'User không tồn tại' });
+  const amount = Number(req.body.amount || 0);
+  if (!Number.isFinite(amount)) return res.status(400).json({ error: 'amount không hợp lệ' });
+  u.coins = Math.max(0, (u.coins || 0) + amount); saveUsers(users);
+  res.json({ ok: true, coins: u.coins });
+});
+
+app.delete('/api/admin/users/:username', authReq, adminReq, (req, res) => {
+  const uname = req.params.username;
+  if (uname.toLowerCase() === req.user.toLowerCase()) return res.status(400).json({ error: 'Không thể tự xóa chính mình' });
+  const users = loadUsers(); const u = users[uname];
+  if (!u) return res.status(404).json({ error: 'User không tồn tại' });
+  for (const h of (u.hostings || [])) {
+    killServerProcess(h.id);
+    try { fs.rmSync(path.join(SERVERS_DIR, h.id), { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(path.join(BACKUPS_DIR, h.id), { recursive: true, force: true }); } catch {}
+  }
+  delete users[uname]; saveUsers(users); res.json({ ok: true });
+});
+
+app.delete('/api/admin/servers/:id', authReq, adminReq, (req, res) => {
+  const id = req.params.id; const users = loadUsers(); let found = false;
+  for (const uname of Object.keys(users)) {
+    const u = users[uname]; if (!Array.isArray(u.hostings)) continue;
+    const before = u.hostings.length;
+    u.hostings = u.hostings.filter(h => h.id !== id);
+    if (u.hostings.length !== before) found = true;
+  }
+  if (!found) return res.status(404).json({ error: 'Không tìm thấy server' });
+  killServerProcess(id);
+  try { fs.rmSync(path.join(SERVERS_DIR, id), { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(path.join(BACKUPS_DIR, id), { recursive: true, force: true }); } catch {}
+  saveUsers(users); res.json({ ok: true });
 });
 
 // ============================================================
@@ -158,49 +276,104 @@ function listFiles(id, sub = '') {
   const dir = safeJoin(srvDir(id), sub);
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).map(e => {
-    const full = path.join(dir, e.name);
-    let stat; try { stat = fs.statSync(full); } catch { return null; }
+    const full = path.join(dir, e.name); let stat; try { stat = fs.statSync(full); } catch { return null; }
     return { name: e.name, isDir: e.isDirectory(), size: stat.size, mtime: stat.mtimeMs, path: sub ? `${sub}/${e.name}` : e.name };
   }).filter(Boolean);
 }
 function readMemoryMB(pid) {
-  try {
-    const st = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-    const m = st.match(/VmRSS:\s+(\d+)\s+kB/);
-    if (m) return parseFloat((parseInt(m[1]) / 1024).toFixed(2));
-  } catch {}
+  try { const st = fs.readFileSync(`/proc/${pid}/status`, 'utf8'); const m = st.match(/VmRSS:\s+(\d+)\s+kB/); if (m) return parseFloat((parseInt(m[1]) / 1024).toFixed(2)); } catch {}
   return 0;
 }
 function dirSizeMB(dir) {
   let total = 0;
   (function walk(d) {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else try { total += fs.statSync(p).size; } catch {}
-    }
+    try {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else try { total += fs.statSync(p).size; } catch {}
+      }
+    } catch {}
   })(dir);
   return parseFloat((total / (1024 * 1024)).toFixed(2));
 }
-function wildcardPath(req) {
-  const s = req.params.splat;
-  return Array.isArray(s) ? s.join('/') : (s || '');
+function wildcardPath(req) { const s = req.params.splat; return Array.isArray(s) ? s.join('/') : (s || ''); }
+
+// ============================================================
+//  PYTHON ENTRY RESOLVER — chạy được MỌI file .py
+// ============================================================
+function resolvePythonEntry(dir, preferred) {
+  const cands = [];
+  if (preferred) cands.push(preferred);
+  cands.push(
+    'main.py', 'app.py', 'bot.py', 'index.py',
+    'run.py', 'server.py', 'start.py', 'launch.py',
+    '__main__.py'
+  );
+  for (const c of cands) {
+    const p = path.join(dir, c);
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return c;
+    } catch {}
+  }
+  // fallback: bất kỳ *.py nào (bỏ qua file _bắt đầu bằng _ và __init__.py)
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    // ưu tiên file không bắt đầu bằng _
+    for (const e of entries) {
+      if (e.isFile() && e.name.endsWith('.py') && !e.name.startsWith('_')) return e.name;
+    }
+    // nếu chỉ có __init__.py hay file bắt đầu bằng _ thì trả luôn
+    for (const e of entries) {
+      if (e.isFile() && e.name.endsWith('.py')) return e.name;
+    }
+  } catch {}
+  return null;
+}
+
+function resolveNodeEntry(dir, preferred) {
+  const cands = [preferred, 'index.js', 'app.js', 'server.js', 'bot.js', 'main.js', 'index.mjs'].filter(Boolean);
+  for (const c of cands) {
+    const p = path.join(dir, c);
+    try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return c; } catch {}
+  }
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const e of entries) {
+      if (e.isFile() && (e.name.endsWith('.js') || e.name.endsWith('.mjs'))) return e.name;
+    }
+  } catch {}
+  return null;
 }
 
 // ============================================================
 //  PROCESS MANAGER
 // ============================================================
 const running = new Map();
-
 function broadcast(id, msg) {
-  const r = running.get(id);
-  if (!r) return;
+  const r = running.get(id); if (!r) return;
   const data = JSON.stringify(msg);
   for (const ws of r.wsClients) if (ws.readyState === 1) ws.send(data);
 }
 
+function findServerOwner(id) {
+  const users = loadUsers();
+  for (const uname of Object.keys(users)) {
+    const u = users[uname];
+    if (Array.isArray(u.hostings) && u.hostings.some(h => h.id === id)) return uname;
+  }
+  return null;
+}
+function canControlServer(req, id) {
+  const owner = findServerOwner(id);
+  if (!owner) return false;
+  return req.isAdmin || owner.toLowerCase() === req.user.toLowerCase();
+}
+
+// ---- START ----
 app.post('/api/servers/:id/start', authReq, (req, res) => {
   const id = req.params.id;
+  if (!canControlServer(req, id)) return res.status(403).json({ error: 'Bạn không có quyền điều khiển server này' });
   if (running.has(id)) {
     try {
       const old = running.get(id);
@@ -209,49 +382,84 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
     } catch {}
     running.delete(id);
   }
-  if (!PY && (req.body.language || 'python') === 'python')
-    return res.status(400).json({ error: 'Python not found on host. Install Python 3.' });
 
   const dir = srvDir(id);
   const lang = req.body.language || 'python';
-  const entry = lang === 'python' ? 'main.py' : (req.body.entry || 'index.js');
   const mem = req.body.memoryMB || 256;
-  const cpu = req.body.cpu || 0.3;
+  const cpu = req.body.cpu || 30;
+
+  let entry;
+  if (lang === 'python') {
+    if (!PY) return res.status(400).json({ error: 'Python not found on host. Cài Python 3.12+ rồi chạy lại app.' });
+    entry = resolvePythonEntry(dir, req.body.entry);
+    if (!entry) {
+      return res.status(400).json({
+        error: 'Không tìm thấy file .py nào trong server. Hãy upload ít nhất 1 file .py (main.py, bot.py, app.py...) trước khi Start.'
+      });
+    }
+  } else {
+    entry = resolveNodeEntry(dir, req.body.entry);
+    if (!entry) {
+      return res.status(400).json({ error: 'Không tìm thấy file entry Node (index.js/app.js/server.js...). Hãy upload file trước.' });
+    }
+  }
+
   const entryPath = path.join(dir, entry);
-  if (!fs.existsSync(entryPath)) return res.status(400).json({ error: `entry not found: ${entry}` });
+  if (!fs.existsSync(entryPath)) {
+    return res.status(400).json({ error: `Không tìm thấy ${entry} trong server.` });
+  }
+
+  // Tạo venv riêng cho server nếu chưa có (chỉ Python, không Docker)
+  let pythonCmd = PY;
+  const venvDir = path.join(dir, '.venv');
+  if (lang === 'python' && !DOCKER && !fs.existsSync(venvDir)) {
+    try {
+      execSync(`${PY} -m venv "${venvDir}"`, { stdio: 'pipe', timeout: 60000 });
+    } catch (e) {
+      // Không tạo được venv → dùng python global, không sao
+      console.log('[venv] không tạo được venv cho', id, e.message);
+    }
+  }
+  if (lang === 'python' && !DOCKER && fs.existsSync(venvDir)) {
+    const vpy = process.platform === 'win32'
+      ? path.join(venvDir, 'Scripts', 'python.exe')
+      : path.join(venvDir, 'bin', 'python');
+    if (fs.existsSync(vpy)) pythonCmd = vpy;
+  }
 
   let proc, docker = false, containerId = null;
   if (DOCKER && lang === 'python') {
     docker = true;
     containerId = 'wb_' + id + '_' + Date.now();
     proc = spawn('docker', [
-      'run', '--rm', '-i', '--name', containerId,
-      '--memory', `${mem}m`, '--cpus', String(cpu),
-      '-v', `${dir}:/app`, '-w', '/app',
-      'python:3.11-slim', 'python', '-u', entry,
+      'run', '--rm', '-i',
+      '--name', containerId,
+      '--memory', `${mem}m`,
+      '--cpus', String((cpu / 100).toFixed(2)),
+      '-v', `${dir}:/app`,
+      '-w', '/app',
+      'python:3.12-slim',
+      'python', '-u', entry
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
   } else {
-    const cmd = lang === 'python' ? PY : NODE_BIN;
+    const cmd = lang === 'python' ? pythonCmd : NODE_BIN;
     const args = lang === 'python' ? ['-u', entry] : [entry];
-    proc = spawn(cmd, args, {
-      cwd: dir,
-      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const env = {
+      ...process.env,
+      PYTHONUNBUFFERED: '1',
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+      PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONPATH: dir,
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    };
+    proc = spawn(cmd, args, { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] });
   }
 
   const rec = {
-    proc,
-    startedAt: Date.now(),
-    wsClients: new Set(),
-    logBuffer: [],
-    docker,
-    containerId,
-    memoryLimit: mem,
-    cpuLimit: cpu,
-    dir,
-    lang,
-    entry,
+    proc, startedAt: Date.now(), wsClients: new Set(), logBuffer: [],
+    docker, containerId, memoryLimit: mem, cpuLimit: cpu,
+    dir, lang, entry, pythonCmd
   };
   running.set(id, rec);
 
@@ -261,11 +469,10 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
       if (!line.trim()) continue;
       const msg = { type: 'log', stream, text: line, time: Date.now() };
       rec.logBuffer.push(msg);
-      if (rec.logBuffer.length > 500) rec.logBuffer.shift();
+      if (rec.logBuffer.length > 800) rec.logBuffer.shift();
       broadcast(id, msg);
     }
   };
-
   proc.stdout.on('data', d => emit('out', d));
   proc.stderr.on('data', d => emit('err', d));
   proc.on('exit', (code, signal) => {
@@ -273,883 +480,446 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
     broadcast(id, { type: 'exit', code, signal });
     running.delete(id);
   });
-  proc.on('error', err => { emit('err', `Spawn error: ${err.message}`); running.delete(id); });
+  proc.on('error', err => {
+    emit('err', `Spawn error: ${err.message}`);
+    running.delete(id);
+  });
 
-  res.json({ ok: true, pid: proc.pid, docker, python: PY, entry });
+  res.json({ ok: true, pid: proc.pid, docker, python: PY, pythonVersion: PY_VERSION, entry, cmd: pythonCmd });
 });
 
+// ---- STOP ----
 app.post('/api/servers/:id/stop', authReq, (req, res) => {
   const id = req.params.id;
-  const r = running.get(id);
-  if (!r) return res.json({ ok: true, note: 'already stopped' });
+  if (!canControlServer(req, id)) return res.status(403).json({ error: 'Bạn không có quyền điều khiển server này' });
+  const r = running.get(id); if (!r) return res.json({ ok: true, note: 'already stopped' });
   try {
-    if (r.docker && r.containerId) {
-      execSync(`docker stop -t 2 ${r.containerId}`);
-    } else if (process.platform === 'win32' && r.proc.pid) {
-      execSync(`taskkill /PID ${r.proc.pid} /T /F`, { stdio: 'ignore' });
-    } else {
-      r.proc.kill('SIGTERM');
-      setTimeout(() => { try { r.proc.kill('SIGKILL'); } catch {} }, 2000);
-    }
-  } catch (e) {}
+    if (r.docker && r.containerId) execSync(`docker stop -t 2 ${r.containerId}`);
+    else if (process.platform === 'win32' && r.proc.pid) execSync(`taskkill /PID ${r.proc.pid} /T /F`, { stdio: 'ignore' });
+    else { r.proc.kill('SIGTERM'); setTimeout(() => { try { r.proc.kill('SIGKILL'); } catch {} }, 2000); }
+  } catch {}
   running.delete(id);
   broadcast(id, { type: 'exit', code: 0, signal: 'SIGTERM' });
   res.json({ ok: true });
 });
 
+// ---- STDIN ----
 app.post('/api/servers/:id/stdin', authReq, (req, res) => {
-  const r = running.get(req.params.id);
-  if (!r) return res.status(400).json({ error: 'not running' });
-  r.proc.stdin.write(req.body.line + '\n');
-  res.json({ ok: true });
+  const id = req.params.id;
+  if (!canControlServer(req, id)) return res.status(403).json({ error: 'Bạn không có quyền điều khiển server này' });
+  const r = running.get(id); if (!r) return res.status(400).json({ error: 'not running' });
+  r.proc.stdin.write(req.body.line + '\n'); res.json({ ok: true });
 });
 
+// ---- STATUS ----
 app.get('/api/servers/:id/status', authReq, (req, res) => {
-  const r = running.get(req.params.id);
-  if (!r) return res.json({ running: false, uptime: 0, pid: null, memoryMB: 0, diskMB: dirSizeMB(srvDir(req.params.id)) });
+  const id = req.params.id;
+  if (!canControlServer(req, id)) return res.status(403).json({ error: 'Bạn không có quyền xem server này' });
+  const r = running.get(id);
+  if (!r) return res.json({ running: false, uptime: 0, pid: null, memoryMB: 0, diskMB: dirSizeMB(srvDir(id)) });
   const mem = r.docker ? 0 : readMemoryMB(r.proc.pid);
-  res.json({
-    running: true,
-    uptime: Math.floor((Date.now() - r.startedAt) / 1000),
-    pid: r.proc.pid,
-    memoryMB: mem,
-    diskMB: dirSizeMB(r.dir),
-    docker: r.docker,
-  });
+  res.json({ running: true, uptime: Math.floor((Date.now() - r.startedAt) / 1000), pid: r.proc.pid, memoryMB: mem, diskMB: dirSizeMB(r.dir), docker: r.docker, entry: r.entry });
+});
+
+// ---- PIP INSTALL ----
+app.post('/api/servers/:id/pip', authReq, (req, res) => {
+  const id = req.params.id;
+  if (!canControlServer(req, id)) return res.status(403).json({ error: 'forbidden' });
+  if (!PY) return res.status(400).json({ error: 'Python not found on host' });
+
+  const dir = srvDir(id);
+  const pkg = String(req.body.package || '').trim();
+  const useReq = !!req.body.requirements;
+
+  // venv nếu có
+  let pipCmd;
+  const venvDir = path.join(dir, '.venv');
+  if (fs.existsSync(venvDir)) {
+    const vpy = process.platform === 'win32'
+      ? path.join(venvDir, 'Scripts', 'python.exe')
+      : path.join(venvDir, 'bin', 'python');
+    if (fs.existsSync(vpy)) pipCmd = `"${vpy}" -m pip install`;
+  }
+  if (!pipCmd) pipCmd = `"${PY}" -m pip install --user`;
+
+  try {
+    let cmd;
+    if (useReq) {
+      const reqFile = path.join(dir, 'requirements.txt');
+      if (!fs.existsSync(reqFile)) {
+        return res.status(400).json({ error: 'Không có requirements.txt trong thư mục server' });
+      }
+      cmd = `${pipCmd} --disable-pip-version-check -r requirements.txt`;
+    } else {
+      if (!/^[a-zA-Z0-9_\-\.\[\]>=<, ]+$/.test(pkg)) {
+        return res.status(400).json({ error: 'Tên package không hợp lệ' });
+      }
+      cmd = `${pipCmd} --disable-pip-version-check ${pkg}`;
+    }
+    const out = execSync(cmd, { cwd: dir, stdio: 'pipe', timeout: 300000 }).toString();
+    res.json({ ok: true, log: out.slice(-3000) });
+  } catch (e) {
+    res.status(400).json({
+      error: 'pip install lỗi',
+      log: ((e.stdout || '') + '\n' + (e.stderr || '') + '\n' + e.message).toString().slice(-3000)
+    });
+  }
 });
 
 // ============================================================
-//  FILES
+//  FILES / BACKUPS / NETWORK
 // ============================================================
 app.get('/api/servers/:id/files', authReq, (req, res) => {
-  try { res.json(listFiles(req.params.id, req.query.path || '')); }
-  catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { res.json(listFiles(req.params.id, req.query.path || '')); } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.get('/api/servers/:id/files/*splat', authReq, (req, res) => {
-  try {
-    const p = safeJoin(srvDir(req.params.id), wildcardPath(req));
-    res.type('text/plain').send(fs.readFileSync(p, 'utf8'));
-  } catch (e) { res.status(404).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { const p = safeJoin(srvDir(req.params.id), wildcardPath(req)); res.type('text/plain').send(fs.readFileSync(p, 'utf8')); } catch (e) { res.status(404).json({ error: e.message }); }
 });
-
 app.post('/api/servers/:id/files/*splat', authReq, (req, res) => {
-  try {
-    const p = safeJoin(srvDir(req.params.id), wildcardPath(req));
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, req.body.content ?? '', 'utf8');
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { const p = safeJoin(srvDir(req.params.id), wildcardPath(req)); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, req.body.content ?? '', 'utf8'); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.delete('/api/servers/:id/files/*splat', authReq, (req, res) => {
-  try {
-    fs.rmSync(safeJoin(srvDir(req.params.id), wildcardPath(req)), { recursive: true, force: true });
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { fs.rmSync(safeJoin(srvDir(req.params.id), wildcardPath(req)), { recursive: true, force: true }); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.post('/api/servers/:id/mkdir', authReq, (req, res) => {
-  try { fs.mkdirSync(safeJoin(srvDir(req.params.id), req.body.name), { recursive: true }); res.json({ ok: true }); }
-  catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { fs.mkdirSync(safeJoin(srvDir(req.params.id), req.body.name), { recursive: true }); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.post('/api/servers/:id/rename', authReq, (req, res) => {
-  try {
-    const base = srvDir(req.params.id);
-    fs.renameSync(safeJoin(base, req.body.from), safeJoin(base, req.body.to));
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { const base = srvDir(req.params.id); fs.renameSync(safeJoin(base, req.body.from), safeJoin(base, req.body.to)); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 app.post('/api/servers/:id/upload', authReq, upload.single('file'), (req, res) => {
-  try {
-    const p = safeJoin(srvDir(req.params.id), req.file.originalname);
-    fs.writeFileSync(p, req.file.buffer);
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { const p = safeJoin(srvDir(req.params.id), req.file.originalname); fs.writeFileSync(p, req.file.buffer); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.post('/api/servers/:id/unzip/*splat', authReq, async (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
-    const dir = srvDir(req.params.id);
-    const zipPath = safeJoin(dir, wildcardPath(req));
-    const zip = await JSZip.loadAsync(fs.readFileSync(zipPath));
-    let count = 0;
-    for (const [name, f] of Object.entries(zip.files)) {
-      if (f.dir) continue;
-      const target = safeJoin(dir, name);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, await f.async('nodebuffer'));
-      count++;
-    }
+    const dir = srvDir(req.params.id); const zipPath = safeJoin(dir, wildcardPath(req));
+    const zip = await JSZip.loadAsync(fs.readFileSync(zipPath)); let count = 0;
+    for (const [name, f] of Object.entries(zip.files)) { if (f.dir) continue; const target = safeJoin(dir, name); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, await f.async('nodebuffer')); count++; }
     res.json({ ok: true, count });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// ============================================================
-//  BACKUPS
-// ============================================================
 app.get('/api/servers/:id/backups', authReq, (req, res) => {
-  const dir = path.join(BACKUPS_DIR, req.params.id);
-  fs.mkdirSync(dir, { recursive: true });
-  const list = fs.readdirSync(dir).map(f => {
-    const st = fs.statSync(path.join(dir, f));
-    return { name: f, size: st.size, mtime: st.mtimeMs };
-  });
-  res.json(list);
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  const dir = path.join(BACKUPS_DIR, req.params.id); fs.mkdirSync(dir, { recursive: true });
+  res.json(fs.readdirSync(dir).map(f => { const st = fs.statSync(path.join(dir, f)); return { name: f, size: st.size, mtime: st.mtimeMs }; }));
 });
-
 app.post('/api/servers/:id/backups', authReq, async (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
-    const id = req.params.id;
-    const dir = path.join(BACKUPS_DIR, id);
-    fs.mkdirSync(dir, { recursive: true });
-    const zip = new JSZip();
-    const src = srvDir(id);
-    (function walk(d, rel = '') {
-      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-        const p = path.join(d, e.name);
-        const r = rel ? `${rel}/${e.name}` : e.name;
-        if (e.isDirectory()) walk(p, r);
-        else zip.file(r, fs.readFileSync(p));
-      }
-    })(src);
-    const name = `backup_${Date.now()}.zip`;
-    fs.writeFileSync(path.join(dir, name), await zip.generateAsync({ type: 'nodebuffer' }));
+    const id = req.params.id; const dir = path.join(BACKUPS_DIR, id); fs.mkdirSync(dir, { recursive: true });
+    const zip = new JSZip(); const src = srvDir(id);
+    (function walk(d, rel = '') { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); const r = rel ? `${rel}/${e.name}` : e.name; if (e.isDirectory()) walk(p, r); else zip.file(r, fs.readFileSync(p)); } })(src);
+    const name = `backup_${Date.now()}.zip`; fs.writeFileSync(path.join(dir, name), await zip.generateAsync({ type: 'nodebuffer' }));
     res.json({ ok: true, name });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.post('/api/servers/:id/backups/:name/restore', authReq, async (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
-    const id = req.params.id;
-    const zip = await JSZip.loadAsync(fs.readFileSync(path.join(BACKUPS_DIR, id, req.params.name)));
-    const target = srvDir(id);
-    fs.rmSync(target, { recursive: true, force: true });
-    fs.mkdirSync(target, { recursive: true });
-    for (const [name, f] of Object.entries(zip.files)) {
-      if (f.dir) continue;
-      const p = safeJoin(target, name);
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, await f.async('nodebuffer'));
-    }
+    const id = req.params.id; const zip = await JSZip.loadAsync(fs.readFileSync(path.join(BACKUPS_DIR, id, req.params.name)));
+    const target = srvDir(id); fs.rmSync(target, { recursive: true, force: true }); fs.mkdirSync(target, { recursive: true });
+    for (const [name, f] of Object.entries(zip.files)) { if (f.dir) continue; const p = safeJoin(target, name); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, await f.async('nodebuffer')); }
     res.json({ ok: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-
 app.delete('/api/servers/:id/backups/:name', authReq, (req, res) => {
-  try {
-    fs.rmSync(path.join(BACKUPS_DIR, req.params.id, req.params.name), { force: true });
-    res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  try { fs.rmSync(path.join(BACKUPS_DIR, req.params.id, req.params.name), { force: true }); res.json({ ok: true }); } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-// ============================================================
-//  NETWORK
-// ============================================================
 const NETWORK_FILE = path.join(DATA_DIR, 'network.json');
 function loadNet() { try { return JSON.parse(fs.readFileSync(NETWORK_FILE, 'utf8')); } catch { return {}; } }
 function saveNet(n) { fs.writeFileSync(NETWORK_FILE, JSON.stringify(n, null, 2)); }
-
 app.get('/api/servers/:id/network', authReq, (req, res) => {
-  const n = loadNet();
-  const id = req.params.id;
-  if (!n[id]) {
-    const used = new Set(Object.values(n).map(x => x.port));
-    let port = 20500; while (used.has(port)) port++;
-    n[id] = { host: os.hostname(), port, protocol: 'tcp' };
-    saveNet(n);
-  }
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
+  const n = loadNet(); const id = req.params.id;
+  if (!n[id]) { const used = new Set(Object.values(n).map(x => x.port)); let port = 20500; while (used.has(port)) port++; n[id] = { host: os.hostname(), port, protocol: 'tcp' }; saveNet(n); }
   res.json(n[id]);
 });
+
+// ============================================================
+//  AUTO RENEW / AUTO DELETE SAU 7 NGÀY
+// ============================================================
+function killServerProcess(id) {
+  if (!running.has(id)) return;
+  const r = running.get(id);
+  try {
+    if (r.docker && r.containerId) execSync(`docker stop -t 2 ${r.containerId}`);
+    else if (process.platform === 'win32' && r.proc.pid) execSync(`taskkill /PID ${r.proc.pid} /T /F`, { stdio: 'ignore' });
+    else r.proc.kill('SIGKILL');
+  } catch {}
+  running.delete(id);
+}
+function processExpirations() {
+  const users = loadUsers(); let changed = false; const now = Date.now();
+  for (const uname of Object.keys(users)) {
+    const u = users[uname]; if (!Array.isArray(u.hostings)) continue; const keep = [];
+    for (const h of u.hostings) {
+      if (!h.expiresAt) { const created = h.createdAt || now; h.expiresAt = created + SERVER_TTL_MS; changed = true; }
+      if (h.expiresAt <= now) {
+        const cost = h.plan || 10;
+        if (u.coins >= cost) { u.coins -= cost; h.expiresAt = now + SERVER_TTL_MS; changed = true; console.log(`[AUTO-RENEW] ${uname} - ${h.id} tự gia hạn -${cost} xu`); }
+        else { console.log(`[AUTO-DELETE] ${uname} - ${h.id} hết hạn, thiếu xu (${u.coins}/${cost}) => xóa`); killServerProcess(h.id); try { fs.rmSync(path.join(SERVERS_DIR, h.id), { recursive: true, force: true }); } catch {} try { fs.rmSync(path.join(BACKUPS_DIR, h.id), { recursive: true, force: true }); } catch {} changed = true; continue; }
+      }
+      keep.push(h);
+    }
+    u.hostings = keep;
+  }
+  if (changed) saveUsers(users);
+}
+processExpirations(); setInterval(processExpirations, 30 * 60 * 1000);
 
 // ============================================================
 //  WEBSOCKET
 // ============================================================
 wss.on('connection', (ws, req) => {
-  const url = new URL(req.url, 'http://x');
-  const id = url.searchParams.get('server');
-  if (!id) return ws.close();
-
-  ws.isAlive = true;
-  ws.serverId = id;
+  const url = new URL(req.url, 'http://x'); const id = url.searchParams.get('server'); if (!id) return ws.close();
+  ws.isAlive = true; ws.serverId = id;
   ws.on('pong', () => { ws.isAlive = true; });
-  ws.on('message', (data) => {
-    try {
-      const msg = JSON.parse(data.toString());
-      if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong', t: Date.now() }));
-    } catch {}
-  });
-
-  const attach = (r) => {
-    r.wsClients.add(ws);
-    if (r.logBuffer) {
-      for (const l of r.logBuffer) ws.send(JSON.stringify(l));
-    }
-    ws.on('close', () => r.wsClients.delete(ws));
-  };
-
-  const r = running.get(id);
-  ws.send(JSON.stringify({ type: 'status', running: !!r }));
+  ws.on('message', (data) => { try { const msg = JSON.parse(data.toString()); if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong', t: Date.now() })); } catch {} });
+  const attach = (r) => { r.wsClients.add(ws); if (r.logBuffer) for (const l of r.logBuffer) ws.send(JSON.stringify(l)); ws.on('close', () => r.wsClients.delete(ws)); };
+  const r = running.get(id); ws.send(JSON.stringify({ type: 'status', running: !!r }));
   if (r) attach(r);
-  else {
-    const t = setInterval(() => {
-      const rr = running.get(id);
-      if (rr) { clearInterval(t); attach(rr); }
-    }, 400);
-    ws.on('close', () => clearInterval(t));
-  }
+  else { const t = setInterval(() => { const rr = running.get(id); if (rr) { clearInterval(t); attach(rr); } }, 400); ws.on('close', () => clearInterval(t)); }
 });
-
-setInterval(() => {
-  wss.clients.forEach(ws => {
-    if (ws.readyState !== 1) return;
-    if (ws.isAlive === false) return ws.terminate();
-    ws.isAlive = false;
-    try { ws.ping(); } catch {}
-  });
-}, 25000);
+setInterval(() => { wss.clients.forEach(ws => { if (ws.readyState !== 1) return; if (ws.isAlive === false) return ws.terminate(); ws.isAlive = false; try { ws.ping(); } catch {} }); }, 25000);
 
 // ============================================================
-//  SERVE HTML — REDESIGNED MODERN UI
+//  ROUTES HTML
 // ============================================================
-app.get('/', (req, res) => { res.type('text/html').send(HTML); });
+app.get('/', (req, res) => { res.type('text/html').send(USER_HTML); });
+app.get('/admin', (req, res) => { res.type('text/html').send(ADMIN_HTML); });
 
-const HTML = `<!DOCTYPE html>
+// ============================================================
+//  HTML USER
+// ============================================================
+const USER_HTML = `<!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Wispbyte — Modern Cloud Hosting</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<title>Duy Phúc Hosting — Python & Node Cloud</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #0a0c10;
-    --bg-2: #0f1318;
-    --surface: rgba(22, 27, 34, 0.72);
-    --surface-solid: #161b22;
-    --border: rgba(240, 246, 252, 0.08);
-    --border-strong: rgba(240, 246, 252, 0.14);
-    --text: #e6edf3;
-    --text-dim: #8b949e;
-    --text-faint: #6e7681;
-    --accent: #58a6ff;
-    --accent-2: #79c0ff;
-    --green: #3fb950;
-    --green-soft: rgba(63, 185, 80, 0.14);
-    --red: #f85149;
-    --red-soft: rgba(248, 81, 73, 0.12);
-    --amber: #fbbf24;
-    --amber-soft: rgba(251, 191, 36, 0.12);
-    --grad-1: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    --grad-2: linear-gradient(135deg, #58a6ff 0%, #a371f7 100%);
-    --grad-3: linear-gradient(135deg, #3fb950 0%, #2ea043 100%);
-    --shadow: 0 8px 32px rgba(0,0,0,0.45);
-    --shadow-lg: 0 16px 48px rgba(0,0,0,0.55);
-    --radius: 12px;
-    --radius-sm: 8px;
-    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --bg:#05070b; --bg2:#0a0f17; --card:rgba(15,20,28,0.72); --border:rgba(255,255,255,0.08);
+    --border-hi:rgba(88,166,255,0.45); --text:#e6edf3; --muted:#7d8590; --blue:#58a6ff;
+    --purple:#bc8cff; --green:#3fb950; --red:#f85149; --amber:#fbbf24;
+    --grad:linear-gradient(135deg,#4f8cff 0%,#bc8cff 60%,#ff7eb6 100%);
+    --grad2:linear-gradient(135deg,#1f6feb,#58a6ff);
   }
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  ::selection { background: rgba(88, 166, 255, 0.35); }
-  html { scroll-behavior: smooth; }
-  body {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    min-height: 100vh;
-    font-size: 14px;
-    line-height: 1.5;
-    -webkit-font-smoothing: antialiased;
-    overflow-x: hidden;
-  }
-  body::before {
-    content: '';
-    position: fixed;
-    inset: 0;
-    background:
-      radial-gradient(ellipse 80% 60% at 20% 0%, rgba(88, 166, 255, 0.12), transparent 60%),
-      radial-gradient(ellipse 70% 50% at 80% 20%, rgba(163, 113, 247, 0.10), transparent 60%),
-      radial-gradient(ellipse 90% 60% at 50% 100%, rgba(63, 185, 80, 0.06), transparent 70%);
-    pointer-events: none;
-    z-index: 0;
-  }
-  ::-webkit-scrollbar { width: 10px; height: 10px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: rgba(240,246,252,0.12); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(240,246,252,0.22); background-clip: content-box; }
+  *{margin:0;padding:0;box-sizing:border-box;} html,body{height:100%;}
+  body{font-family:'Inter',system-ui,sans-serif;
+    background:radial-gradient(1200px 700px at 15% -10%,rgba(79,140,255,0.16),transparent 60%),
+               radial-gradient(1000px 600px at 110% 15%,rgba(188,140,255,0.14),transparent 60%),
+               radial-gradient(900px 500px at 50% 110%,rgba(63,185,80,0.08),transparent 60%),var(--bg);
+    color:var(--text);min-height:100vh;font-size:14px;-webkit-font-smoothing:antialiased;overflow-x:hidden;}
+  a{color:var(--blue);text-decoration:none;}
+  button{font-family:inherit;background:var(--grad2);color:#fff;border:none;padding:10px 18px;border-radius:10px;
+    font-weight:600;cursor:pointer;font-size:13px;transition:.2s;box-shadow:0 6px 20px rgba(31,111,235,0.35);}
+  button:hover{transform:translateY(-1px);filter:brightness(1.1);box-shadow:0 8px 24px rgba(31,111,235,0.45);}
+  button:active{transform:translateY(0);}
+  button:disabled{background:#1c232d;color:#5c6570;box-shadow:none;cursor:not-allowed;transform:none;}
+  button.blue{background:var(--grad2);}
+  button.red{background:linear-gradient(135deg,#da3633,#f85149);box-shadow:0 6px 20px rgba(248,81,73,0.35);}
+  button.gray{background:#1c232d;color:#c9d1d9;box-shadow:none;border:1px solid var(--border);}
+  button.gray:hover{background:#252e3a;}
+  input,select{font-family:inherit;background:rgba(10,15,23,0.85);border:1px solid var(--border);color:var(--text);
+    padding:11px 14px;border-radius:10px;outline:none;font-size:13px;transition:.2s;width:100%;}
+  input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(88,166,255,0.18);}
 
-  a { color: var(--accent); text-decoration: none; transition: color 0.2s; }
-  a:hover { color: var(--accent-2); }
+  .auth-screen{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;position:relative;}
+  .auth-screen::before{content:'';position:absolute;inset:0;
+    background:radial-gradient(600px 300px at 50% 0%,rgba(79,140,255,0.18),transparent 70%);pointer-events:none;}
+  .auth-card{position:relative;z-index:1;width:100%;max-width:430px;background:rgba(15,20,28,0.78);
+    backdrop-filter:blur(24px);border:1px solid var(--border);border-radius:22px;padding:40px 36px;
+    box-shadow:0 30px 80px rgba(0,0,0,0.65),inset 0 1px 0 rgba(255,255,255,0.06);}
+  .auth-logo{width:56px;height:56px;border-radius:16px;background:var(--grad);display:grid;place-items:center;
+    font-size:26px;margin-bottom:22px;box-shadow:0 10px 30px rgba(79,140,255,0.45);}
+  .auth-card h1{font-size:24px;font-weight:800;margin-bottom:6px;letter-spacing:-0.5px;}
+  .auth-card p.sub{color:var(--muted);font-size:13px;margin-bottom:28px;}
+  .auth-card input{margin-bottom:14px;padding:13px 15px;font-size:13.5px;}
+  .auth-card button.main{width:100%;padding:14px;font-size:14px;margin-top:8px;}
+  .auth-switch{text-align:center;margin-top:20px;font-size:13px;color:var(--muted);}
+  .auth-switch a{cursor:pointer;font-weight:600;color:var(--blue);}
 
-  /* ===== BUTTONS ===== */
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    background: var(--grad-3); color: #fff; border: none;
-    padding: 10px 18px; border-radius: var(--radius-sm);
-    font-weight: 600; font-size: 13px; cursor: pointer;
-    font-family: inherit;
-    transition: transform 0.15s var(--ease), box-shadow 0.2s, filter 0.2s;
-    box-shadow: 0 2px 8px rgba(63, 185, 80, 0.25);
-    white-space: nowrap;
-  }
-  .btn:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.08); box-shadow: 0 4px 14px rgba(63, 185, 80, 0.35); }
-  .btn:active:not(:disabled) { transform: translateY(0); }
-  .btn:disabled { background: #21262d; color: var(--text-faint); cursor: not-allowed; box-shadow: none; }
-  .btn.blue { background: linear-gradient(135deg, #1f6feb 0%, #58a6ff 100%); box-shadow: 0 2px 8px rgba(88, 166, 255, 0.3); }
-  .btn.blue:hover:not(:disabled) { box-shadow: 0 4px 14px rgba(88, 166, 255, 0.4); }
-  .btn.red { background: linear-gradient(135deg, #da3633 0%, #f85149 100%); box-shadow: 0 2px 8px rgba(248, 81, 73, 0.3); }
-  .btn.red:hover:not(:disabled) { box-shadow: 0 4px 14px rgba(248, 81, 73, 0.4); }
-  .btn.gray { background: rgba(110, 118, 129, 0.15); color: var(--text); box-shadow: none; border: 1px solid var(--border-strong); }
-  .btn.gray:hover:not(:disabled) { background: rgba(110, 118, 129, 0.25); box-shadow: none; }
-  .btn.ghost { background: transparent; border: 1px solid var(--border-strong); color: var(--text-dim); box-shadow: none; }
-  .btn.ghost:hover:not(:disabled) { background: rgba(110,118,129,0.12); color: var(--text); }
-  .btn.sm { padding: 7px 12px; font-size: 12px; }
-  .btn.block { width: 100%; }
-  .btn.lg { padding: 13px 24px; font-size: 14px; }
+  .app{display:flex;min-height:100vh;}
+  .sidebar{width:256px;background:rgba(10,15,23,0.72);backdrop-filter:blur(20px);
+    border-right:1px solid var(--border);padding:24px 14px;display:flex;flex-direction:column;
+    position:sticky;top:0;height:100vh;}
+  .brand{display:flex;align-items:center;gap:12px;padding:0 10px 26px;font-size:17px;font-weight:800;letter-spacing:-0.3px;}
+  .brand-ico{width:34px;height:34px;border-radius:10px;background:var(--grad);display:grid;place-items:center;
+    font-size:16px;box-shadow:0 6px 18px rgba(79,140,255,0.4);}
+  .nav-item{padding:11px 14px;border-radius:10px;cursor:pointer;color:var(--muted);margin-bottom:4px;
+    display:flex;align-items:center;gap:12px;font-size:14px;font-weight:500;transition:.18s;}
+  .nav-item:hover{background:rgba(255,255,255,0.05);color:var(--text);}
+  .nav-item.active{background:linear-gradient(90deg,rgba(79,140,255,0.22),rgba(188,140,255,0.08));
+    color:#fff;border-left:3px solid var(--blue);}
+  .main{flex:1;padding:30px 38px;overflow-y:auto;max-width:1400px;margin:0 auto;width:100%;}
+  .topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:30px;flex-wrap:wrap;gap:12px;}
+  .topbar h1{font-size:26px;font-weight:800;letter-spacing:-0.6px;
+    background:linear-gradient(90deg,#fff,#b9c6d8);-webkit-background-clip:text;background-clip:text;color:transparent;}
+  .user-chip{display:flex;align-items:center;gap:12px;}
+  .coin{background:rgba(251,191,36,0.14);color:var(--amber);padding:8px 15px;border-radius:10px;
+    font-weight:700;font-size:13px;border:1px solid rgba(251,191,36,0.3);display:flex;align-items:center;gap:6px;}
+  .avatar{width:40px;height:40px;border-radius:12px;background:var(--grad);display:grid;place-items:center;
+    color:#fff;font-weight:800;font-size:15px;box-shadow:0 6px 18px rgba(79,140,255,0.4);}
 
-  /* ===== INPUTS ===== */
-  .input, input, select {
-    background: rgba(13, 17, 23, 0.6);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 11px 14px;
-    border-radius: var(--radius-sm);
-    outline: none;
-    font-size: 13px;
-    font-family: inherit;
-    transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
-    width: 100%;
-  }
-  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.15); background: rgba(13, 17, 23, 0.9); }
-  input::placeholder { color: var(--text-faint); }
+  .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:20px;}
+  @media (max-width:960px){.grid-2{grid-template-columns:1fr;}.sidebar{width:78px;padding:16px 8px;}
+    .brand span,.nav-item span.label{display:none;}.main{padding:20px;}}
+  .card{background:var(--card);backdrop-filter:blur(16px);border:1px solid var(--border);
+    border-radius:18px;padding:24px;box-shadow:0 12px 36px rgba(0,0,0,0.4),inset 0 1px 0 rgba(255,255,255,0.04);}
+  .card h2{font-size:16px;font-weight:700;margin-bottom:16px;display:flex;align-items:center;gap:8px;}
+  .muted{color:var(--muted);font-size:13px;}
 
-  /* ===== AUTH ===== */
-  .auth-wrap {
-    max-width: 400px; margin: 0 auto; padding: 40px 32px;
-    background: var(--surface);
-    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
-    border: 1px solid var(--border-strong);
-    border-radius: 20px;
-    box-shadow: var(--shadow-lg);
-    position: relative; z-index: 1;
-    animation: fadeUp 0.5s var(--ease);
-  }
-  .auth-wrap::before {
-    content: ''; position: absolute; inset: -1px; border-radius: 20px; padding: 1px;
-    background: linear-gradient(135deg, rgba(88,166,255,0.5), rgba(163,113,247,0.3), transparent 60%);
-    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-    -webkit-mask-composite: xor; mask-composite: exclude; pointer-events: none;
-  }
-  #authScreen {
-    position: fixed; inset: 0; z-index: 100;
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 20px;
-    background: radial-gradient(ellipse at 50% 0%, rgba(88,166,255,0.08), transparent 60%), var(--bg);
-  }
-  #authScreen.hidden { display: none; }
-  .auth-logo {
-    display: flex; align-items: center; gap: 10px;
-    font-size: 26px; font-weight: 800; letter-spacing: -0.5px;
-    margin-bottom: 28px; color: #fff;
-    position: relative; z-index: 1;
-  }
-  .auth-logo .logo-mark {
-    width: 36px; height: 36px; border-radius: 10px;
-    background: var(--grad-2);
-    display: grid; place-items: center; font-size: 18px;
-    box-shadow: 0 4px 16px rgba(88,166,255,0.4);
-  }
-  .auth-wrap h1 { color: #fff; font-size: 22px; font-weight: 700; margin-bottom: 6px; letter-spacing: -0.3px; }
-  .auth-wrap p { color: var(--text-dim); font-size: 13px; margin-bottom: 24px; }
-  .auth-wrap input { margin-bottom: 12px; padding: 12px 14px; font-size: 14px; }
-  .auth-wrap .btn { width: 100%; padding: 13px; font-size: 14px; margin-top: 4px; }
-  .auth-switch { text-align: center; margin-top: 18px; font-size: 13px; color: var(--text-dim); }
-  .auth-switch a { cursor: pointer; font-weight: 600; }
+  .plan-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;}
+  .plan-box{background:rgba(10,15,23,0.75);border:1px solid var(--border);border-radius:16px;
+    padding:20px;transition:.22s;display:flex;flex-direction:column;position:relative;overflow:hidden;}
+  .plan-box::before{content:'';position:absolute;inset:0;opacity:0.08;pointer-events:none;
+    background:radial-gradient(300px 160px at 100% 0%,var(--plan-color,#58a6ff),transparent 70%);}
+  .plan-box:hover{border-color:var(--border-hi);transform:translateY(-3px);box-shadow:0 14px 36px rgba(88,166,255,0.14);}
+  .plan-box h3{font-size:15px;font-weight:800;margin-bottom:6px;position:relative;z-index:1;}
+  .plan-box .price{color:var(--amber);font-weight:800;font-size:22px;margin:12px 0 14px;position:relative;z-index:1;}
+  .plan-box button{width:100%;margin-top:auto;position:relative;z-index:1;}
 
-  /* ===== LAYOUT ===== */
-  .layout { display: flex; min-height: 100vh; position: relative; z-index: 1; }
-  .sidebar {
-    width: 244px; background: rgba(13, 17, 23, 0.6);
-    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
-    border-right: 1px solid var(--border);
-    padding: 22px 14px;
-    position: sticky; top: 0; height: 100vh;
-    display: flex; flex-direction: column;
-    transition: transform 0.3s var(--ease);
-    z-index: 20;
-  }
-  .brand {
-    display: flex; align-items: center; gap: 10px;
-    color: #fff; font-size: 18px; font-weight: 800; letter-spacing: -0.4px;
-    padding: 4px 10px 24px 10px;
-  }
-  .brand-dot {
-    width: 30px; height: 30px; border-radius: 9px;
-    background: var(--grad-2);
-    display: grid; place-items: center;
-    font-size: 15px;
-    box-shadow: 0 4px 14px rgba(88,166,255,0.35);
-    flex-shrink: 0;
-  }
-  .nav-item {
-    padding: 10px 12px; border-radius: var(--radius-sm); cursor: pointer;
-    color: var(--text-dim); margin-bottom: 2px;
-    display: flex; align-items: center; gap: 11px; font-size: 13.5px; font-weight: 500;
-    transition: all 0.2s var(--ease);
-    user-select: none;
-  }
-  .nav-item .ico { font-size: 15px; }
-  .nav-item:hover { background: rgba(110,118,129,0.12); color: var(--text); }
-  .nav-item.active {
-    background: linear-gradient(135deg, rgba(88,166,255,0.18), rgba(163,113,247,0.12));
-    color: #fff; font-weight: 600;
-    box-shadow: inset 0 0 0 1px rgba(88,166,255,0.25);
-  }
-  .nav-item.active .ico { filter: drop-shadow(0 0 6px rgba(88,166,255,0.6)); }
-  .sidebar-footer {
-    margin-top: auto; padding: 12px 10px 0 10px;
-    border-top: 1px solid var(--border);
-    font-size: 11px; color: var(--text-faint);
-  }
-  .sidebar-footer .status-dot {
-    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
-    background: var(--green); margin-right: 6px;
-    box-shadow: 0 0 8px var(--green);
-    animation: pulse 2s infinite;
-  }
+  .srv-card{background:rgba(10,15,23,0.72);border:1px solid var(--border);border-radius:16px;
+    padding:20px 22px;margin-bottom:12px;cursor:pointer;transition:.22s;position:relative;overflow:hidden;}
+  .srv-card::after{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;
+    background:var(--srv-color,var(--blue));opacity:.85;}
+  .srv-card:hover{border-color:var(--border-hi);transform:translateY(-2px);box-shadow:0 12px 32px rgba(88,166,255,0.12);}
+  .srv-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
+  .srv-name{font-weight:700;font-size:15px;display:flex;align-items:center;gap:9px;}
+  .badge{font-size:11px;padding:3px 11px;border-radius:20px;font-weight:700;letter-spacing:0.3px;}
+  .badge.on{background:rgba(63,185,80,0.15);color:var(--green);border:1px solid rgba(63,185,80,0.4);}
+  .badge.off{background:rgba(139,148,158,0.12);color:var(--muted);border:1px solid var(--border);}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:7px;}
+  .dot.on{background:var(--green);box-shadow:0 0 10px var(--green);animation:pulse 1.8s infinite;}
+  .dot.off{background:#484f58;}
+  @keyframes pulse{0%,100%{opacity:1;}50%{opacity:.4;}}
+  .srv-meta{color:var(--muted);font-size:12px;}
+  .srv-expiry{margin-top:10px;font-size:12px;padding:6px 11px;border-radius:8px;background:rgba(88,166,255,0.08);
+    color:var(--blue);border:1px solid rgba(88,166,255,0.2);display:inline-block;}
+  .srv-expiry.warn{background:rgba(251,191,36,0.1);color:var(--amber);border-color:rgba(251,191,36,0.28);}
+  .srv-expiry.danger{background:rgba(248,81,73,0.1);color:var(--red);border-color:rgba(248,81,73,0.32);}
 
-  .main { flex: 1; padding: 24px 32px; overflow-y: auto; min-width: 0; }
-  .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 28px; gap: 16px; flex-wrap: wrap; }
-  .topbar h1 { color: #fff; font-size: 24px; font-weight: 700; letter-spacing: -0.4px; }
-  .topbar .subtitle { color: var(--text-dim); font-size: 13px; margin-top: 2px; }
-  .user-chip { display: flex; align-items: center; gap: 12px; }
-  .coin {
-    display: flex; align-items: center; gap: 6px;
-    background: linear-gradient(135deg, rgba(251,191,36,0.16), rgba(251,191,36,0.08));
-    color: var(--amber); padding: 7px 14px; border-radius: 20px;
-    font-weight: 700; font-size: 13px;
-    border: 1px solid rgba(251,191,36,0.25);
-  }
-  .avatar {
-    width: 36px; height: 36px; border-radius: 50%;
-    background: var(--grad-2);
-    display: grid; place-items: center;
-    color: #fff; font-weight: 700; font-size: 14px;
-    box-shadow: 0 2px 10px rgba(88,166,255,0.35);
-  }
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,0.78);backdrop-filter:blur(8px);display:none;
+    justify-content:center;align-items:center;z-index:1000;padding:12px;}
+  .modal.show{display:flex;}
+  .modal-box{background:#0a0f17;border:1px solid var(--border);border-radius:20px;width:100%;max-width:1160px;
+    height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 40px 100px rgba(0,0,0,0.8);}
+  .modal-header{padding:18px 24px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;
+    align-items:center;flex-wrap:wrap;gap:10px;background:rgba(15,20,28,0.7);}
+  .modal-header h2{font-size:18px;font-weight:800;}
+  .modal-header p{color:var(--muted);font-size:12px;margin-top:2px;}
+  .tabs{display:flex;background:#05070b;border-bottom:1px solid var(--border);overflow-x:auto;padding:0 16px;gap:2px;}
+  .tab{padding:13px 18px;cursor:pointer;color:var(--muted);font-size:13px;font-weight:500;
+    border-bottom:2px solid transparent;white-space:nowrap;transition:.15s;}
+  .tab.active{color:#fff;border-bottom-color:var(--purple);}
+  .tab:hover:not(.active){color:var(--text);}
+  .modal-body{flex:1;overflow-y:auto;background:#05070b;position:relative;}
 
-  /* ===== CARDS ===== */
-  .card {
-    background: var(--surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 22px;
-    transition: border-color 0.25s, transform 0.25s var(--ease);
-  }
-  .card:hover { border-color: var(--border-strong); }
-  .card h2 { color: #fff; font-size: 15px; font-weight: 600; margin-bottom: 14px; display: flex; align-items: center; gap: 8px; }
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-  @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
-  .muted { color: var(--text-faint); font-size: 12.5px; }
+  .console-wrap{display:flex;flex-direction:column;height:100%;padding:18px;gap:14px;}
+  .terminal{flex:1;background:#02040a;border-radius:12px;padding:16px;font-family:'JetBrains Mono','Consolas',monospace;
+    font-size:13px;color:#e6edf3;overflow-y:auto;line-height:1.65;border:1px solid var(--border);min-height:220px;position:relative;}
+  .terminal::before{content:'● ● ●';display:block;color:#3a424d;letter-spacing:4px;font-size:10px;margin-bottom:10px;}
+  .terminal .t{color:#6e7681;} .terminal .o{color:#e6edf3;} .terminal .e{color:#f85149;} .terminal .s{color:#58a6ff;}
+  .console-input{display:flex;background:#02040a;border:1px solid var(--border);border-radius:12px;overflow:hidden;}
+  .console-input span{padding:12px 16px;color:#6e7681;font-family:'JetBrains Mono',monospace;}
+  .console-input input{flex:1;background:transparent;border:none;color:#fff;padding:12px;
+    font-family:'JetBrains Mono',monospace;font-size:13px;outline:none;}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;}
+  @media (max-width:768px){.stats{grid-template-columns:repeat(2,1fr);}}
+  .stat{background:rgba(15,20,28,0.75);border:1px solid var(--border);border-radius:12px;padding:14px;}
+  .stat .lbl{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.6px;font-weight:600;}
+  .stat .val{color:#fff;font-weight:700;font-size:15px;margin-top:5px;}
 
-  /* ===== PLANS ===== */
-  .plan-box {
-    background: rgba(13,17,23,0.5);
-    border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 18px; margin-bottom: 12px;
-    transition: border-color 0.25s, transform 0.25s var(--ease);
-    position: relative; overflow: hidden;
-  }
-  .plan-box:hover { border-color: rgba(88,166,255,0.4); transform: translateY(-2px); }
-  .plan-box h3 { color: #fff; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
-  .plan-box .price {
-    background: linear-gradient(135deg, #fbbf24, #f59e0b);
-    -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
-    font-weight: 800; font-size: 22px; margin: 12px 0;
-  }
-  .plan-box .btn { width: 100%; }
+  .files-wrap{padding:18px;display:flex;flex-direction:column;height:100%;position:relative;}
+  .toolbar{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;}
+  .toolbar button{flex:1;padding:11px;min-width:120px;}
+  .file-table{width:100%;border-collapse:collapse;background:rgba(15,20,28,0.7);border:1px solid var(--border);
+    border-radius:12px;overflow:hidden;}
+  .file-table th,.file-table td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:13px;}
+  .file-table th{background:rgba(5,7,11,0.85);color:var(--muted);font-weight:600;font-size:12px;}
+  .file-table tr:last-child td{border-bottom:none;}
+  .file-table tr:hover{background:rgba(88,166,255,0.06);}
+  .file-link{color:var(--text);cursor:pointer;font-weight:500;}
+  .file-link:hover{color:var(--blue);}
+  .file-menu-btn{cursor:pointer;color:var(--muted);font-weight:800;letter-spacing:2px;padding:4px 10px;
+    border-radius:6px;display:inline-block;}
+  .file-menu-btn:hover{color:#fff;background:#1c232d;}
 
-  /* ===== LANG PICKER ===== */
-  .lang-opt {
-    flex: 1; padding: 14px;
-    border-radius: var(--radius-sm);
-    cursor: pointer; text-align: center;
-    font-weight: 600; font-size: 13px;
-    transition: all 0.2s var(--ease);
-    border: 1px solid var(--border-strong);
-    background: rgba(13,17,23,0.5);
-    color: var(--text-dim);
-    display: flex; align-items: center; justify-content: center; gap: 8px;
-  }
-  .lang-opt:hover { border-color: rgba(88,166,255,0.5); color: var(--text); }
-  .lang-opt.active {
-    border-color: var(--accent); color: var(--accent);
-    background: linear-gradient(135deg, rgba(88,166,255,0.14), rgba(163,113,247,0.08));
-    box-shadow: 0 0 0 3px rgba(88,166,255,0.1);
-  }
-  .lang-opt .emoji { font-size: 16px; }
+  .dropdown{position:fixed;background:#121922;border:1px solid #2a3441;border-radius:10px;
+    box-shadow:0 16px 40px rgba(0,0,0,0.75);z-index:9999;display:none;flex-direction:column;min-width:130px;
+    padding:5px 0;overflow:hidden;}
+  .dropdown.show{display:flex;}
+  .dropdown button{background:transparent;color:#c9d1d9;text-align:left;padding:9px 15px;border-radius:0;
+    font-weight:500;font-size:13px;width:100%;box-shadow:none;}
+  .dropdown button:hover{background:#1c232d;color:#fff;transform:none;}
+  .dropdown button.del{color:var(--red);}
+  .dropdown button.del:hover{background:rgba(248,81,73,0.12);}
 
-  /* ===== SERVER CARDS ===== */
-  .srv-card {
-    background: var(--surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 16px 20px; margin-bottom: 12px;
-    cursor: pointer;
-    transition: all 0.25s var(--ease);
-    position: relative; overflow: hidden;
-  }
-  .srv-card::before {
-    content: ''; position: absolute; inset: 0;
-    background: linear-gradient(135deg, rgba(88,166,255,0.06), transparent 50%);
-    opacity: 0; transition: opacity 0.25s; pointer-events: none;
-  }
-  .srv-card:hover {
-    border-color: rgba(88,166,255,0.5);
-    transform: translateY(-2px);
-    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
-  }
-  .srv-card:hover::before { opacity: 1; }
-  .srv-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 10px; }
-  .srv-name { color: #fff; font-weight: 600; font-size: 14.5px; display: flex; align-items: center; gap: 8px; }
-  .badge {
-    font-size: 10.5px; padding: 3px 10px; border-radius: 20px; font-weight: 700;
-    letter-spacing: 0.4px; text-transform: uppercase;
-    display: inline-flex; align-items: center; gap: 5px;
-    flex-shrink: 0;
-  }
-  .badge.on {
-    background: var(--green-soft); color: var(--green);
-    border: 1px solid rgba(63,185,80,0.3);
-  }
-  .badge.off { background: rgba(110,118,129,0.15); color: var(--text-dim); border: 1px solid var(--border-strong); }
-  .srv-meta { color: var(--text-faint); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; }
-  .srv-meta .k { color: var(--text-dim); }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
-  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); animation: pulse 2s infinite; }
-  .dot.off { background: var(--text-faint); }
+  .editor-full{position:absolute;inset:0;background:#05070b;display:none;flex-direction:column;z-index:50;}
+  .editor-full.show{display:flex;}
+  .editor-bar{padding:14px 18px;background:#121922;border-bottom:1px solid var(--border);
+    display:flex;justify-content:space-between;align-items:center;}
+  .editor-bar span{font-weight:700;}
+  textarea.code{flex:1;background:#02040a;color:#e6edf3;border:none;padding:18px;
+    font-family:'JetBrains Mono',monospace;font-size:14px;resize:none;outline:none;line-height:1.6;}
 
-  /* ===== MODAL ===== */
-  .modal {
-    position: fixed; inset: 0;
-    background: rgba(1, 4, 9, 0.7);
-    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-    display: none; justify-content: center; align-items: center;
-    z-index: 1000; padding: 14px;
-    animation: fadeIn 0.2s var(--ease);
-  }
-  .modal.show { display: flex; }
-  .modal-box {
-    background: rgba(22, 27, 34, 0.92);
-    backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
-    border: 1px solid var(--border-strong);
-    border-radius: 16px;
-    width: 100%; max-width: 1120px; height: 90vh;
-    display: flex; flex-direction: column;
-    overflow: hidden;
-    box-shadow: var(--shadow-lg);
-    animation: slideUp 0.3s var(--ease);
-  }
-  .modal-header {
-    padding: 18px 22px;
-    border-bottom: 1px solid var(--border);
-    display: flex; justify-content: space-between; align-items: center;
-    gap: 12px; flex-wrap: wrap;
-    background: rgba(13,17,23,0.6);
-  }
-  .modal-header h2 { color: #fff; font-size: 17px; font-weight: 700; margin: 0; letter-spacing: -0.3px; }
-  .modal-header p { color: var(--text-faint); font-size: 12px; margin-top: 2px; font-family: 'JetBrains Mono', monospace; }
+  .placeholder{padding:50px 20px;text-align:center;color:var(--muted);}
+  .placeholder h3{color:#fff;margin-bottom:10px;font-size:17px;}
+  .placeholder .box{background:rgba(15,20,28,0.75);border:1px solid var(--border);border-radius:14px;
+    padding:20px;margin:16px auto;max-width:560px;text-align:left;}
 
-  /* ===== TABS ===== */
-  .tabs {
-    display: flex; background: rgba(13,17,23,0.6);
-    border-bottom: 1px solid var(--border);
-    overflow-x: auto; padding: 0 16px;
-    scrollbar-width: none;
-  }
-  .tabs::-webkit-scrollbar { display: none; }
-  .tab {
-    padding: 13px 18px; cursor: pointer;
-    color: var(--text-dim); font-size: 13px; font-weight: 500;
-    border-bottom: 2px solid transparent;
-    white-space: nowrap;
-    transition: color 0.2s, border-color 0.2s;
-  }
-  .tab:hover:not(.active) { color: var(--text); }
-  .tab.active { color: #fff; border-bottom-color: var(--accent); font-weight: 600; }
-
-  .modal-body { flex: 1; overflow-y: auto; background: rgba(13,17,23,0.5); position: relative; }
-
-  /* ===== CONSOLE ===== */
-  .console-wrap { display: flex; flex-direction: column; height: 100%; padding: 16px; gap: 12px; }
-  .terminal {
-    flex: 1;
-    background: #010409;
-    border-radius: var(--radius-sm);
-    padding: 14px 16px;
-    font-family: 'JetBrains Mono', 'Consolas', monospace;
-    font-size: 12.5px;
-    color: #e6edf3;
-    overflow-y: auto;
-    white-space: pre-wrap;
-    line-height: 1.6;
-    border: 1px solid var(--border-strong);
-    min-height: 200px;
-  }
-  .terminal::-webkit-scrollbar-thumb { background: rgba(240,246,252,0.15); }
-  .terminal .t { color: var(--text-faint); user-select: none; }
-  .terminal .o { color: #e6edf3; }
-  .terminal .e { color: #ff7b72; }
-  .terminal .s { color: #79c0ff; }
-  .console-input {
-    display: flex;
-    background: #010409;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
-    transition: border-color 0.2s, box-shadow 0.2s;
-  }
-  .console-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(88,166,255,0.12); }
-  .console-input span {
-    padding: 10px 14px; color: var(--accent);
-    font-family: 'JetBrains Mono', monospace;
-    font-weight: 700; font-size: 14px;
-  }
-  .console-input input {
-    flex: 1; background: transparent; border: none;
-    color: #fff; padding: 10px 14px 10px 0;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12.5px; outline: none;
-  }
-  .console-input input:focus { box-shadow: none; }
-
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
-  @media (max-width: 768px) { .stats { grid-template-columns: repeat(2, 1fr); } }
-  .stat {
-    background: rgba(22,27,34,0.6);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 12px 14px;
-    transition: border-color 0.2s;
-  }
-  .stat:hover { border-color: var(--border-strong); }
-  .stat .lbl {
-    color: var(--text-faint); font-size: 10.5px;
-    text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600;
-  }
-  .stat .val {
-    color: #fff; font-weight: 600; font-size: 14px; margin-top: 4px;
-    font-family: 'JetBrains Mono', monospace;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-
-  /* ===== FILES ===== */
-  .files-wrap { padding: 16px; display: flex; flex-direction: column; height: 100%; position: relative; }
-  .toolbar { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
-  .toolbar .btn { flex: 1; min-width: 120px; }
-  .file-table {
-    width: 100%; border-collapse: collapse;
-    background: rgba(22,27,34,0.6);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
-  }
-  .file-table th, .file-table td {
-    padding: 11px 16px; text-align: left;
-    border-bottom: 1px solid var(--border);
-    font-size: 13px;
-  }
-  .file-table th {
-    background: rgba(13,17,23,0.7);
-    color: var(--text-faint); font-weight: 600;
-    font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.5px;
-  }
-  .file-table tr:last-child td { border-bottom: none; }
-  .file-table tbody tr { transition: background 0.15s; }
-  .file-table tbody tr:hover { background: rgba(88,166,255,0.06); }
-  .file-link { color: var(--text); cursor: pointer; transition: color 0.2s; display: inline-flex; align-items: center; gap: 8px; }
-  .file-link:hover { color: var(--accent); }
-  .file-menu-btn {
-    cursor: pointer; color: var(--text-faint);
-    font-weight: 700; letter-spacing: 2px;
-    padding: 4px 10px; border-radius: 6px; display: inline-block;
-    transition: all 0.2s;
-  }
-  .file-menu-btn:hover { color: #fff; background: rgba(110,118,129,0.2); }
-
-  .dropdown {
-    position: fixed;
-    background: #1c2128;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
-    box-shadow: 0 12px 32px rgba(0,0,0,0.6);
-    z-index: 9999;
-    display: none;
-    flex-direction: column;
-    min-width: 140px;
-    padding: 6px;
-    overflow: hidden;
-    animation: popIn 0.15s var(--ease);
-  }
-  .dropdown.show { display: flex; }
-  .dropdown button {
-    background: transparent; color: var(--text);
-    text-align: left; padding: 8px 12px;
-    border-radius: 6px; border: none;
-    font-weight: 500; font-size: 13px; width: 100%;
-    box-shadow: none; justify-content: flex-start;
-    display: flex; align-items: center; gap: 8px;
-  }
-  .dropdown button:hover { background: rgba(88,166,255,0.15); color: #fff; box-shadow: none; transform: none; }
-  .dropdown button.del { color: var(--red); }
-  .dropdown button.del:hover { background: var(--red-soft); color: var(--red); }
-
-  /* ===== EDITOR ===== */
-  .editor-full {
-    position: absolute; inset: 0;
-    background: #0d1117;
-    display: none; flex-direction: column;
-    z-index: 50;
-  }
-  .editor-full.show { display: flex; }
-  .editor-bar {
-    padding: 12px 16px; background: rgba(22,27,34,0.95);
-    border-bottom: 1px solid var(--border);
-    display: flex; justify-content: space-between; align-items: center;
-    gap: 10px;
-  }
-  .editor-bar span {
-    color: #fff; font-weight: 600; font-size: 13px;
-    font-family: 'JetBrains Mono', monospace;
-    display: flex; align-items: center; gap: 8px;
-  }
-  textarea.code {
-    flex: 1; background: #010409; color: #e6edf3;
-    border: none; padding: 18px 20px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13.5px; line-height: 1.6;
-    resize: none; outline: none; width: 100%;
-    tab-size: 4;
-  }
-
-  /* ===== PLACEHOLDER ===== */
-  .placeholder { padding: 32px 20px; text-align: center; color: var(--text-dim); }
-  .placeholder h3 { color: #fff; margin-bottom: 6px; font-size: 16px; }
-  .placeholder .box {
-    background: rgba(22,27,34,0.6);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 18px; margin: 16px auto;
-    max-width: 560px; text-align: left;
-  }
-  .placeholder .box p { margin-bottom: 8px; font-size: 13px; }
-  .placeholder .box strong { color: var(--text); font-family: 'JetBrains Mono', monospace; }
-
-  /* ===== TOAST ===== */
-  .toast {
-    position: fixed; bottom: 24px; right: 24px;
-    background: rgba(22, 27, 34, 0.95);
-    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--border-strong);
-    border-left: 3px solid var(--accent);
-    padding: 13px 18px;
-    border-radius: var(--radius-sm);
-    display: none; z-index: 2000; color: #fff;
-    font-weight: 500; font-size: 13px;
-    box-shadow: var(--shadow);
-    max-width: 340px;
-  }
-  .toast.show { display: block; animation: slideInR 0.28s var(--ease); }
-  .toast.ok { border-left-color: var(--green); }
-  .toast.err { border-left-color: var(--red); }
-
-  .hidden { display: none !important; }
-
-  /* ===== ANIMATIONS ===== */
-  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-  @keyframes fadeUp { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
-  @keyframes slideUp { from { opacity: 0; transform: translateY(20px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
-  @keyframes slideInR { from { opacity: 0; transform: translateX(30px); } to { opacity: 1; transform: translateX(0); } }
-  @keyframes popIn { from { opacity: 0; transform: scale(0.95); } to { opacity: 1; transform: scale(1); } }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-
-  /* ===== RESPONSIVE ===== */
-  .menu-toggle {
-    display: none; background: transparent; border: 1px solid var(--border-strong);
-    color: var(--text); padding: 8px 10px; border-radius: 8px; cursor: pointer;
-    font-size: 16px; box-shadow: none;
-  }
-  @media (max-width: 768px) {
-    .sidebar {
-      position: fixed; left: 0; top: 0; bottom: 0;
-      transform: translateX(-100%);
-      width: 240px;
-      box-shadow: 0 0 40px rgba(0,0,0,0.5);
-    }
-    .sidebar.open { transform: translateX(0); }
-    .menu-toggle { display: inline-flex; align-items: center; justify-content: center; }
-    .main { padding: 16px; }
-    .topbar h1 { font-size: 20px; }
-    .modal-box { height: 96vh; border-radius: 12px; }
-    .modal { padding: 6px; }
-    .file-table th:nth-child(2), .file-table td:nth-child(2) { width: 40px; }
-    .stats { grid-template-columns: repeat(2, 1fr); }
-    .auth-wrap { padding: 28px 22px; }
-    .grid-2 { gap: 14px; }
-    .card { padding: 16px; }
-    .toolbar .btn { flex: 1 1 calc(50% - 4px); }
-  }
-  @media (max-width: 400px) {
-    .user-chip .coin { padding: 5px 10px; font-size: 12px; }
-    .auth-wrap h1 { font-size: 19px; }
-  }
-  .menu-backdrop {
-    display: none; position: fixed; inset: 0;
-    background: rgba(0,0,0,0.5); z-index: 15;
-  }
-  .menu-backdrop.show { display: block; }
+  .toast{position:fixed;bottom:26px;right:26px;background:#121922;border:1px solid #2a3441;
+    border-left:4px solid var(--blue);padding:14px 20px;border-radius:10px;display:none;z-index:3000;
+    color:#fff;box-shadow:0 20px 50px rgba(0,0,0,0.65);font-size:13px;}
+  .toast.show{display:block;animation:slideIn .25s;}
+  .toast.ok{border-left-color:var(--green);}
+  .toast.err{border-left-color:var(--red);}
+  @keyframes slideIn{from{transform:translateX(100%);opacity:0;}to{transform:translateX(0);opacity:1;}}
+  .hidden{display:none !important;}
 </style>
 </head>
 <body>
 
-<div id="authScreen">
-  <div class="auth-logo"><span class="logo-mark">⚡</span> Wispbyte</div>
-  <div class="auth-wrap">
-    <h1 id="authTitle">Chào mừng trở lại</h1>
-    <p id="authSub">Đăng nhập để quản lý server của bạn.</p>
-    <input id="authUser" placeholder="Username" autocomplete="username">
-    <input id="authPass" type="password" placeholder="Password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doAuth()">
-    <button class="btn" onclick="doAuth()" id="authBtn">Đăng nhập</button>
-    <div class="auth-switch">Chưa có tài khoản? <a onclick="toggleAuth()" id="authSwitch">Đăng ký</a></div>
+<div id="authScreen" class="auth-screen">
+  <div class="auth-card">
+    <div class="auth-logo">⚡</div>
+    <h1 id="authTitle">Chào mừng đến Duy Phúc Hosting</h1>
+    <p class="sub" id="authSub">Đăng nhập để quản lý cloud server của bạn.</p>
+    <input id="authUser" placeholder="Tên đăng nhập" autocomplete="username">
+    <input id="authPass" type="password" placeholder="Mật khẩu" autocomplete="current-password">
+    <button class="main" onclick="doAuth()" id="authBtn">Đăng nhập</button>
+    <div class="auth-switch">Chưa có tài khoản? <a onclick="toggleAuth()" id="authSwitch">Đăng ký ngay</a></div>
   </div>
 </div>
 
-<div class="menu-backdrop" id="menuBackdrop" onclick="toggleSidebar(false)"></div>
-
-<div id="app" class="layout hidden">
-  <aside class="sidebar" id="sidebar">
-    <div class="brand"><span class="brand-dot">⚡</span> Wispbyte</div>
-    <div class="nav-item active" onclick="showPage('dashboard'); toggleSidebar(false)"><span class="ico">📊</span> Dashboard</div>
-    <div class="nav-item" onclick="showPage('servers'); toggleSidebar(false)"><span class="ico">🖥️</span> Servers</div>
-    <div class="nav-item" onclick="showPage('coins'); toggleSidebar(false)"><span class="ico">💰</span> Coins</div>
-    <div class="nav-item" onclick="logout()"><span class="ico">🚪</span> Logout</div>
-    <div class="sidebar-footer">
-      <div><span class="status-dot"></span> All systems normal</div>
-    </div>
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-ico">⚡</div><span>Duy Phúc Hosting</span></div>
+    <div class="nav-item active" onclick="showPage('dashboard')">📊 <span class="label">Dashboard</span></div>
+    <div class="nav-item" onclick="showPage('servers')">🖥️ <span class="label">Servers</span></div>
+    <div class="nav-item" onclick="showPage('coins')">💎 <span class="label">Coins</span></div>
+    <div class="nav-item" onclick="logout()">🚪 <span class="label">Đăng xuất</span></div>
   </aside>
   <main class="main">
     <div class="topbar">
-      <div style="display:flex;align-items:center;gap:12px;">
-        <button class="menu-toggle" onclick="toggleSidebar(true)">☰</button>
-        <div>
-          <h1 id="pageTitle">Dashboard</h1>
-          <div class="subtitle" id="pageSubtitle">Tổng quan tài khoản và server</div>
-        </div>
-      </div>
+      <h1 id="pageTitle">Dashboard</h1>
       <div class="user-chip">
-        <div class="coin"><span>💰</span> <span id="coinDisplay">0 xu</span></div>
+        <div class="coin">💎 <span id="coinDisplay">0 xu</span></div>
         <div class="avatar" id="avatar">U</div>
       </div>
     </div>
@@ -1165,9 +935,9 @@ const HTML = `<!DOCTYPE html>
         <p id="mSub">ID: srv_xxx</p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button id="btnStart" class="btn blue" onclick="startServer()">▶ Start</button>
-        <button id="btnStop" class="btn red" onclick="stopServer()" disabled>⏹ Stop</button>
-        <button class="btn gray" onclick="closeModal()">Đóng</button>
+        <button id="btnStart" class="blue" onclick="startServer()">▶ Start</button>
+        <button id="btnStop" class="red" onclick="stopServer()" disabled>⏹ Stop</button>
+        <button class="gray" onclick="closeModal()">Đóng</button>
       </div>
     </div>
     <div class="tabs">
@@ -1185,7 +955,7 @@ const HTML = `<!DOCTYPE html>
           <input id="cmdInput" placeholder="Nhập lệnh..." onkeydown="onCmd(event)" disabled>
         </div>
         <div class="stats">
-          <div class="stat"><div class="lbl">Address</div><div class="val" id="stAddr">localhost</div></div>
+          <div class="stat"><div class="lbl">Address</div><div class="val" id="stAddr" style="font-size:12px;">localhost</div></div>
           <div class="stat"><div class="lbl">Uptime</div><div class="val" id="stUptime">0h 0m 0s</div></div>
           <div class="stat"><div class="lbl">Memory</div><div class="val" id="stMem">0 MiB</div></div>
           <div class="stat"><div class="lbl">Disk</div><div class="val" id="stDisk">0 MiB</div></div>
@@ -1193,9 +963,9 @@ const HTML = `<!DOCTYPE html>
       </div>
       <div id="tab-files" class="files-wrap" style="display:none;">
         <div class="toolbar">
-          <button class="btn gray" onclick="mkDir()">📁 Create Directory</button>
-          <button class="btn" onclick="document.getElementById('fileInput').click()">⬆ Upload</button>
-          <button class="btn gray" onclick="newFile()">📄 New File</button>
+          <button class="gray" onclick="mkDir()">Create Directory</button>
+          <button onclick="document.getElementById('fileInput').click()">Upload</button>
+          <button class="gray" onclick="newFile()">New File</button>
           <input type="file" id="fileInput" onchange="onUpload(event)" style="display:none;">
         </div>
         <table class="file-table">
@@ -1203,26 +973,26 @@ const HTML = `<!DOCTYPE html>
           <tbody id="fileBody"></tbody>
         </table>
         <div class="dropdown" id="fileMenu">
-          <button onclick="editSelectedFile()">✏️ Edit</button>
-          <button onclick="renameSelectedFile()">🏷 Rename</button>
-          <button id="unzipBtn" style="color:#fbbf24;display:none;" onclick="unzipSelectedFile()">📦 Unzip</button>
-          <button class="del" onclick="deleteSelectedFile()">🗑 Delete</button>
+          <button onclick="editSelectedFile()">Edit</button>
+          <button onclick="renameSelectedFile()">Rename</button>
+          <button id="unzipBtn" style="color:#fbbf24;display:none;" onclick="unzipSelectedFile()">Unzip</button>
+          <button class="del" onclick="deleteSelectedFile()">Delete</button>
         </div>
         <div class="editor-full" id="editor">
           <div class="editor-bar">
             <span id="editorName">main.py</span>
             <div style="display:flex;gap:8px;">
-              <button class="btn" onclick="saveFile()">💾 Save</button>
-              <button class="btn gray" onclick="closeEditor()">Close</button>
+              <button onclick="saveFile()">Save</button>
+              <button class="gray" onclick="closeEditor()">Close</button>
             </div>
           </div>
-          <textarea class="code" id="codeArea" spellcheck="false"></textarea>
+          <textarea class="code" id="codeArea"></textarea>
         </div>
       </div>
       <div id="tab-backups" class="placeholder" style="display:none;">
         <h3>Backups</h3>
         <div class="box">
-          <button class="btn" onclick="makeBackup()">➕ Tạo backup</button>
+          <button onclick="makeBackup()">Tạo backup</button>
           <div id="backupList" style="margin-top:14px;"></div>
         </div>
       </div>
@@ -1237,9 +1007,24 @@ const HTML = `<!DOCTYPE html>
       <div id="tab-startup" class="placeholder" style="display:none;">
         <h3>Startup</h3>
         <div class="box">
-          <p>Entry: <strong id="stEntry">main.py</strong></p>
+          <p>Entry: <strong id="stEntry">auto</strong></p>
           <p>Language: <strong id="stLang">python</strong></p>
-          <p class="muted" style="margin-top:10px;">Mọi file Python đều chạy qua <b>main.py</b> — hãy đổi tên file bạn muốn chạy thành main.py trong tab Files.</p>
+          <div style="margin-top:12px;">
+            <label class="muted" style="font-size:12px;">File entry (để trống = tự động dò)</label>
+            <input id="entryInput" placeholder="vd: bot.py / main.py / app.py" style="margin-top:6px;">
+          </div>
+          <div style="margin-top:12px;">
+            <label class="muted" style="font-size:12px;">Cài thư viện Python (pip install)</label>
+            <input id="pipInput" placeholder="vd: requests discord.py flask" style="margin-top:6px;">
+            <div style="display:flex;gap:8px;margin-top:8px;">
+              <button class="gray" style="flex:1;" onclick="pipInstall()">Cài package</button>
+              <button class="gray" style="flex:1;" onclick="pipRequirements()">Cài requirements.txt</button>
+            </div>
+          </div>
+          <p class="muted" style="margin-top:12px;">
+            Python: tự dò <b>main.py → app.py → bot.py → index.py → run.py → server.py</b> rồi tới bất kỳ <b>*.py</b> nào.
+            Nhập tên file cụ thể ở trên để ưu tiên chạy file đó.
+          </p>
         </div>
       </div>
     </div>
@@ -1251,37 +1036,28 @@ const HTML = `<!DOCTYPE html>
 <script>
 let token = localStorage.getItem('wb_token') || null;
 let authMode = 'login';
-let state = { coins: 0, hostings: [] };
+let state = { coins: 0, hostings: [], coinsToday: 0, lastCoinAt: 0, plans: {}, isAdmin: false, username: '', python: null, pythonVersion: '' };
 let currentIdx = -1;
+let currentServerId = null;
 let selectedLang = 'python';
 let ws = null, uptimeTimer = null, wsReconnectTimer = null, wsPingTimer = null;
 let selFile = null, editingFileName = null;
-
-function toggleSidebar(open) {
-  const sb = document.getElementById('sidebar');
-  const bd = document.getElementById('menuBackdrop');
-  if (open) { sb.classList.add('open'); bd.classList.add('show'); }
-  else { sb.classList.remove('open'); bd.classList.remove('show'); }
-}
+let claimTimer = null;
 
 function toggleAuth() {
   authMode = authMode === 'login' ? 'register' : 'login';
-  document.getElementById('authTitle').textContent = authMode === 'login' ? 'Chào mừng trở lại' : 'Tạo tài khoản';
-  document.getElementById('authSub').textContent = authMode === 'login' ? 'Đăng nhập để quản lý server.' : 'Đăng ký miễn phí, bắt đầu ngay.';
+  document.getElementById('authTitle').textContent = authMode === 'login' ? 'Chào mừng đến Duy Phúc Hosting' : 'Tạo tài khoản mới';
+  document.getElementById('authSub').textContent = authMode === 'login' ? 'Đăng nhập để quản lý cloud server của bạn.' : 'Đăng ký miễn phí, bắt đầu ngay.';
   document.getElementById('authBtn').textContent = authMode === 'login' ? 'Đăng nhập' : 'Đăng ký';
-  document.getElementById('authSwitch').textContent = authMode === 'login' ? 'Đăng ký' : 'Đăng nhập';
+  document.getElementById('authSwitch').textContent = authMode === 'login' ? 'Đăng ký ngay' : 'Đăng nhập';
   document.querySelector('.auth-switch').firstChild.textContent = authMode === 'login' ? 'Chưa có tài khoản? ' : 'Đã có tài khoản? ';
 }
-
 async function doAuth() {
   const u = document.getElementById('authUser').value.trim();
   const p = document.getElementById('authPass').value;
   if (!u || !p) return toast('Nhập đủ thông tin', 'err');
   try {
-    const r = await fetch('/api/auth/' + authMode, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: u, password: p }),
-    });
+    const r = await fetch('/api/auth/' + authMode, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) });
     const j = await r.json();
     if (!r.ok) return toast(j.error || 'Lỗi', 'err');
     token = j.token; localStorage.setItem('wb_token', token);
@@ -1290,164 +1066,153 @@ async function doAuth() {
     document.getElementById('app').classList.remove('hidden');
     document.getElementById('avatar').textContent = u[0].toUpperCase();
     showPage('dashboard');
-    toast('Xin chào ' + u, 'ok');
-  } catch (e) {
-    toast('Lỗi kết nối server', 'err');
-  }
+    toast('Xin chào ' + u + ' 👋', 'ok');
+  } catch (e) { toast('Lỗi kết nối server', 'err'); }
 }
-
 async function loadMe() {
   const r = await fetch('/api/auth/me', { headers: { 'x-auth-token': token } });
-  if (!r.ok) { logout(); return; }
+  if (!r.ok) { logout(); return false; }
   const j = await r.json();
+  state.username = j.username; state.isAdmin = !!j.isAdmin;
   state.coins = j.coins; state.hostings = j.hostings || [];
+  state.coinsToday = j.coinsToday || 0; state.lastCoinAt = j.lastCoinAt || 0;
+  state.plans = j.plans || {};
+  state.python = j.python; state.pythonVersion = j.pythonVersion || '';
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
+  document.getElementById('avatar').textContent = j.username[0].toUpperCase();
+  return true;
 }
-
 function logout() {
+  if (token) fetch('/api/auth/logout', { method: 'POST', headers: { 'x-auth-token': token } }).catch(()=>{});
   token = null; localStorage.removeItem('wb_token');
   document.getElementById('app').classList.add('hidden');
   document.getElementById('authScreen').classList.remove('hidden');
 }
-
+function planCardsHTML() {
+  return Object.entries(state.plans).map(([price, p]) =>
+    '<div class="plan-box" style="--plan-color:' + (p.color || '#58a6ff') + '">' +
+      '<h3>' + p.name + '</h3>' +
+      '<div class="muted">CPU ' + p.cpu + '% · RAM ' + p.memory + ' · Disk ' + p.storage + ' · Hạn 7 ngày</div>' +
+      '<div class="price">' + price + ' xu</div>' +
+      '<button onclick="buy(' + price + ')" id="buy' + price + '">Mua ngay</button>' +
+    '</div>'
+  ).join('');
+}
 function showPage(p) {
   document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
-  document.querySelectorAll('.nav-item').forEach(el => {
-    const t = el.textContent.toLowerCase();
-    if ((p === 'coins' && t.includes('coin')) || (p === 'servers' && t.includes('server')) || (p === 'dashboard' && t.includes('dashboard'))) el.classList.add('active');
-  });
-  const titles = { dashboard: ['Dashboard', 'Tổng quan tài khoản và server'], servers: ['Servers', 'Quản lý tất cả server của bạn'], coins: ['Coins', 'Nhận xu và mua server'] };
-  document.getElementById('pageTitle').textContent = titles[p][0];
-  document.getElementById('pageSubtitle').textContent = titles[p][1];
+  document.querySelectorAll('.nav-item').forEach(el => { if (el.textContent.toLowerCase().includes(p === 'coins' ? 'coin' : p)) el.classList.add('active'); });
+  document.getElementById('pageTitle').textContent = p === 'dashboard' ? 'Dashboard' : p === 'servers' ? 'Servers' : 'Coins';
   const c = document.getElementById('pageContent');
-
   if (p === 'dashboard') {
     c.innerHTML = '<div class="grid-2">' +
-      '<div class="card"><h2>🎁 Nhận xu miễn phí</h2><p class="muted" style="margin-bottom:14px;">Mỗi ngày nhận tối đa 10 xu. Dùng xu để mua server.</p><button class="btn lg block" id="claimBtn" onclick="claim()">Nhận 10 xu hôm nay</button></div>' +
+      '<div class="card"><h2>💎 Nhặt xu</h2><p class="muted" style="margin-bottom:14px;">Mỗi lần bấm được <b>+1 xu</b>, đợi 10 giây mới nhặt tiếp. Tối đa 10 xu/ngày.</p>' +
+      '<button id="claimBtn" style="width:100%;padding:13px;" onclick="claim()">Nhặt 1 xu</button>' +
+      '<p class="muted" style="margin-top:10px;" id="claimInfo"></p></div>' +
       '<div class="card"><h2>🖥️ Server của bạn</h2><div id="srvList"></div></div></div>' +
-      '<div style="margin-top:20px;" class="card"><h2>✨ Tạo server mới</h2>' +
+      '<div style="margin-top:20px;" class="card"><h2>🚀 Tạo server mới</h2>' +
       '<div style="display:flex;gap:10px;margin-bottom:16px;">' +
-      '<div class="lang-opt active" data-lang="python" onclick="pickLang(\\'python\\')"><span class="emoji">🐍</span> Python</div>' +
-      '<div class="lang-opt" data-lang="node" onclick="pickLang(\\'node\\')"><span class="emoji">🟩</span> Node.js</div></div>' +
-      '<div class="grid-2">' +
-      '<div class="plan-box"><h3>Gói Cơ Bản</h3><div class="muted">CPU 30% · RAM 256MB · Disk 1GB</div><div class="price">10 xu</div><button class="btn block" onclick="buy(10)" id="buy10">Mua ngay</button></div>' +
-      '<div class="plan-box"><h3>Gói Nhân Đôi</h3><div class="muted">CPU 60% · RAM 512MB · Disk 2GB</div><div class="price">20 xu</div><button class="btn block" onclick="buy(20)" id="buy20">Mua ngay</button></div>' +
-      '</div></div>';
-    renderServers();
-    refreshBuyButtons();
+      '<div class="lang-opt" data-lang="python" onclick="pickLang(\\'python\\')" style="flex:1;padding:12px;border:1px solid #58a6ff;background:rgba(88,166,255,0.12);border-radius:10px;cursor:pointer;text-align:center;color:#58a6ff;font-weight:700;">🐍 Python</div>' +
+      '<div class="lang-opt" data-lang="node" onclick="pickLang(\\'node\\')" style="flex:1;padding:12px;border:1px solid rgba(255,255,255,0.1);background:rgba(10,15,23,0.6);border-radius:10px;cursor:pointer;text-align:center;color:#8b949e;font-weight:700;">🟩 Node.js</div></div>' +
+      '<div class="plan-grid">' + planCardsHTML() + '</div>' +
+      '<p class="muted" style="margin-top:14px;">⏳ Sau 7 ngày: nếu tài khoản còn đủ xu, server tự động gia hạn. Nếu không đủ xu, server sẽ tự động bị xóa. Server mới tạo sẽ trống — bạn tự upload file code vào tab Files.</p>' +
+      (state.python ? '<p class="muted" style="margin-top:8px;">🐍 Python: <b>' + state.python + '</b> ' + (state.pythonVersion || '') + '</p>' : '<p style="color:#f85149;margin-top:8px;">⚠️ Máy chủ chưa có Python — server Python sẽ không chạy được.</p>') +
+      '</div>';
+    renderServers(); refreshBuyButtons(); updateClaimUI();
   } else if (p === 'servers') {
-    c.innerHTML = '<div id="srvListFull"></div>';
-    renderServersFull();
+    c.innerHTML = '<div id="srvListFull"></div>'; renderServersFull();
   } else if (p === 'coins') {
-    c.innerHTML = '<div class="card"><h2>💰 Số dư: <span id="coinBig" style="color:var(--amber);">' + state.coins + ' xu</span></h2><p class="muted" style="margin:12px 0;">Nhận 10 xu mỗi ngày. Xu dùng để mua server.</p><button class="btn lg" onclick="claim()">Nhận 10 xu hôm nay</button></div>';
+    c.innerHTML = '<div class="card"><h2>Số dư: <span style="color:#fbbf24;">' + state.coins + ' xu</span></h2>' +
+      '<p class="muted" style="margin:12px 0;">Nhặt +1 xu mỗi 10 giây, tối đa 10 xu/ngày.</p>' +
+      '<button onclick="claim()" id="claimBtn2" style="padding:12px 24px;">Nhặt 1 xu</button>' +
+      '<p class="muted" style="margin-top:10px;" id="claimInfo2"></p></div>';
+    updateClaimUI();
   }
 }
-
 function pickLang(lang) {
   selectedLang = lang;
   document.querySelectorAll('.lang-opt').forEach(el => {
-    el.classList.toggle('active', el.dataset.lang === lang);
+    const on = el.dataset.lang === lang;
+    el.style.borderColor = on ? '#58a6ff' : 'rgba(255,255,255,0.1)';
+    el.style.background = on ? 'rgba(88,166,255,0.12)' : 'rgba(10,15,23,0.6)';
+    el.style.color = on ? '#58a6ff' : '#8b949e';
   });
 }
-
 function refreshBuyButtons() {
-  const b10 = document.getElementById('buy10'), b20 = document.getElementById('buy20');
-  if (b10) b10.disabled = state.coins < 10;
-  if (b20) b20.disabled = state.coins < 20;
+  Object.keys(state.plans).forEach(price => { const btn = document.getElementById('buy' + price); if (btn) btn.disabled = state.coins < Number(price); });
 }
-
+function updateClaimUI() {
+  const now = Date.now(); const remaining = Math.max(0, 10 * 1000 - (now - state.lastCoinAt));
+  const maxed = (state.coinsToday || 0) >= 10;
+  const btn = document.getElementById('claimBtn') || document.getElementById('claimBtn2');
+  const info = document.getElementById('claimInfo') || document.getElementById('claimInfo2');
+  if (btn) {
+    if (maxed) { btn.disabled = true; btn.textContent = '✅ Đã đủ 10 xu hôm nay'; }
+    else if (remaining > 0) { btn.disabled = true; btn.textContent = '⏳ ' + Math.ceil(remaining / 1000) + 's...'; }
+    else { btn.disabled = false; btn.textContent = 'Nhặt 1 xu'; }
+  }
+  if (info) info.textContent = 'Hôm nay: ' + (state.coinsToday || 0) + '/10 xu';
+  if (claimTimer) clearInterval(claimTimer);
+  if (!maxed && remaining > 0) claimTimer = setInterval(() => { updateClaimUI(); }, 250);
+}
 async function claim() {
   const r = await fetch('/api/auth/claim', { method: 'POST', headers: { 'x-auth-token': token } });
   const j = await r.json();
-  if (!r.ok) return toast(j.error === 'already' ? 'Đã nhận hôm nay' : 'Lỗi', 'err');
-  state.coins = j.coins;
+  if (!r.ok) {
+    if (j.error === 'cooldown') { state.lastCoinAt = Date.now() - (10000 - j.waitMs); updateClaimUI(); return toast(j.message, 'err'); }
+    if (j.error === 'max_today') return toast(j.message || 'Hết xu hôm nay', 'err');
+    return toast(j.error || 'Lỗi', 'err');
+  }
+  state.coins = j.coins; state.coinsToday = j.coinsToday; state.lastCoinAt = j.lastCoinAt;
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
-  refreshBuyButtons();
-  toast('+10 xu!', 'ok');
+  refreshBuyButtons(); updateClaimUI(); toast('+1 xu! 💎', 'ok');
 }
-
 async function buy(price) {
   if (state.coins < price) return toast('Không đủ xu', 'err');
-  const specs = price === 10
-    ? { cpu: 30, memory: '256 MiB', storage: '1 GiB', memoryMB: 256 }
-    : { cpu: 60, memory: '512 MiB', storage: '2 GiB', memoryMB: 512 };
+  const p = state.plans[price] || state.plans[String(price)];
+  if (!p) return toast('Gói không tồn tại', 'err');
   const id = 'srv_' + Math.random().toString(36).substr(2, 6);
-  const entry = selectedLang === 'python' ? 'main.py' : 'index.js';
-  const starter = selectedLang === 'python'
-    ? 'import time\\nprint("Bot is starting...")\\nwhile True:\\n    print("Sent message successfully!")\\n    time.sleep(2)\\n'
-    : 'console.log("Bot is starting...");\\nsetInterval(()=>console.log("Sent message successfully!"), 2000);\\n';
-  const r = await fetch('/api/servers/' + id + '/files/' + entry, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ content: starter }),
-  });
-  if (!r.ok) return toast('Tạo server fail', 'err');
+  const entry = '';
+  const now = Date.now();
   state.coins -= price;
-  state.hostings.unshift({
-    id, language: selectedLang, plan: price, cpu: specs.cpu, memory: specs.memory, storage: specs.storage,
-    memoryMB: specs.memoryMB, entry, isRunning: false, name: (selectedLang === 'python' ? 'Python' : 'Node') + ' Server #' + (state.hostings.length + 1),
-  });
-  await fetch('/api/auth/save', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ coins: state.coins, hostings: state.hostings }),
-  });
+  state.hostings.unshift({ id, language: selectedLang, plan: price, cpu: p.cpu, memory: p.memory, storage: p.storage, memoryMB: p.memoryMB, entry, isRunning: false, createdAt: now, expiresAt: now + 7*24*60*60*1000, name: (selectedLang === 'python' ? 'Python' : 'Node') + ' - ' + p.name });
+  await fetch('/api/auth/save', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ coins: state.coins, hostings: state.hostings }) });
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
-  renderServers();
-  refreshBuyButtons();
-  toast('Mua thành công!', 'ok');
+  renderServers(); refreshBuyButtons(); toast('Mua gói ' + p.name + ' thành công! Server đang trống — hãy upload file .py trong tab Files. 🚀', 'ok');
 }
-
-function renderServers() {
-  const el = document.getElementById('srvList');
-  if (!el) return;
-  if (!state.hostings.length) { el.innerHTML = '<p class="muted">Chưa có server nào. Mua bên dưới.</p>'; return; }
-  el.innerHTML = state.hostings.map((h, i) => srvCardHTML(h, i)).join('');
-  document.querySelectorAll('.srv-card').forEach((el, i) => el.onclick = () => openModal(i));
-}
-function renderServersFull() {
-  const el = document.getElementById('srvListFull');
-  if (!el) return;
-  if (!state.hostings.length) { el.innerHTML = '<p class="muted">Chưa có server nào.</p>'; return; }
-  el.innerHTML = state.hostings.map((h, i) => srvCardHTML(h, i)).join('');
-  document.querySelectorAll('.srv-card').forEach((el, i) => el.onclick = () => openModal(i));
-}
+function timeLeftText(expiresAt) { if (!expiresAt) return 'Chưa rõ hạn'; const ms = expiresAt - Date.now(); if (ms <= 0) return 'Đã hết hạn'; const d = Math.floor(ms / (24*3600*1000)); const h = Math.floor((ms % (24*3600*1000)) / (3600*1000)); const m = Math.floor((ms % (3600*1000)) / (60*1000)); if (d > 0) return 'Còn ' + d + ' ngày ' + h + ' giờ'; if (h > 0) return 'Còn ' + h + ' giờ ' + m + ' phút'; return 'Còn ' + m + ' phút'; }
+function expiryClass(expiresAt) { if (!expiresAt) return ''; const ms = expiresAt - Date.now(); if (ms <= 24*3600*1000) return 'danger'; if (ms <= 2*24*3600*1000) return 'warn'; return ''; }
+function renderServers() { const el = document.getElementById('srvList'); if (!el) return; if (!state.hostings.length) { el.innerHTML = '<p class="muted">Chưa có server nào.</p>'; return; } el.innerHTML = state.hostings.map((h, i) => srvCardHTML(h, i)).join(''); document.querySelectorAll('.srv-card').forEach((el, i) => el.onclick = () => openModal(i)); }
+function renderServersFull() { const el = document.getElementById('srvListFull'); if (!el) return; if (!state.hostings.length) { el.innerHTML = '<p class="muted">Chưa có server nào.</p>'; return; } el.innerHTML = state.hostings.map((h, i) => srvCardHTML(h, i)).join(''); document.querySelectorAll('.srv-card').forEach((el, i) => el.onclick = () => openModal(i)); }
 function srvCardHTML(h, i) {
-  const on = h.isRunning;
-  return '<div class="srv-card">' +
-    '<div class="srv-top">' +
-      '<div class="srv-name"><span class="dot ' + (on?'on':'off') + '"></span>' + (h.name || 'Server') + ' <span class="muted" style="font-weight:400;">(' + h.language + ')</span></div>' +
-      '<div class="badge ' + (on?'on':'off') + '">' + (on?'Online':'Offline') + '</div>' +
-    '</div>' +
-    '<div class="srv-meta"><span><span class="k">ID:</span> ' + h.id + '</span><span><span class="k">RAM:</span> ' + h.memory + '</span><span><span class="k">Disk:</span> ' + h.storage + '</span><span><span class="k">Gói:</span> ' + h.plan + ' xu</span></div>' +
-  '</div>';
+  const on = h.isRunning; const exp = timeLeftText(h.expiresAt); const eCls = expiryClass(h.expiresAt);
+  const pname = (state.plans[h.plan] && state.plans[h.plan].name) || (h.plan + ' xu');
+  const pcolor = (state.plans[h.plan] && state.plans[h.plan].color) || '#58a6ff';
+  return '<div class="srv-card" style="--srv-color:' + pcolor + '">' +
+    '<div class="srv-top"><div class="srv-name"><span class="dot ' + (on?'on':'off') + '"></span>' + (h.name || 'Server') + ' <span class="muted" style="font-weight:400;">(' + h.language + ')</span></div><div class="badge ' + (on?'on':'off') + '">' + (on?'ONLINE':'OFFLINE') + '</div></div>' +
+    '<div class="srv-meta">ID: ' + h.id + ' · CPU ' + h.cpu + '% · RAM ' + h.memory + ' · Disk ' + h.storage + ' · Gói ' + pname + '</div>' +
+    '<div class="srv-expiry ' + eCls + '">⏳ ' + exp + ' · tự gia hạn -' + h.plan + ' xu nếu đủ</div></div>';
 }
-
 function openModal(i) {
-  currentIdx = i;
-  const h = state.hostings[i];
+  currentIdx = i; const h = state.hostings[i]; currentServerId = h.id;
   document.getElementById('mTitle').textContent = (h.name || 'Server');
   document.getElementById('mSub').textContent = 'ID: ' + h.id + ' · ' + h.language;
   document.getElementById('stAddr').textContent = location.host + '/' + h.id;
-  document.getElementById('stEntry').textContent = h.language === 'python' ? 'main.py' : (h.entry || 'index.js');
+  document.getElementById('stEntry').textContent = h.entry || 'auto';
   document.getElementById('stLang').textContent = h.language;
+  const ei = document.getElementById('entryInput'); if (ei) ei.value = h.entry || '';
   document.getElementById('srvModal').classList.add('show');
   switchTab('console');
   document.getElementById('term').innerHTML = '';
-  connectWS(h.id);
-  refreshFiles();
-  pollStatus();
-  loadNetwork();
-  setRunUI(h.isRunning);
+  connectWS(h.id); refreshFiles(h.id); pollStatus(h.id); loadNetwork(h.id); setRunUI(h.isRunning);
 }
-
 function closeModal() {
   document.getElementById('srvModal').classList.remove('show');
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
   if (wsPingTimer) clearInterval(wsPingTimer);
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   if (uptimeTimer) { clearInterval(uptimeTimer); uptimeTimer = null; }
-  currentIdx = -1;
+  currentIdx = -1; currentServerId = null;
 }
-
 function switchTab(t) {
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
   document.querySelector('.tab[data-tab="' + t + '"]').classList.add('active');
@@ -1457,104 +1222,46 @@ function switchTab(t) {
   else if (t === 'files') { el.style.display = 'flex'; closeEditor(); }
   else el.style.display = 'block';
   if (t === 'backups') loadBackups();
-  if (t === 'network') loadNetwork();
+  if (t === 'network') loadNetwork(currentServerId);
 }
-
 function connectWS(id) {
-  if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
-  if (wsPingTimer) clearInterval(wsPingTimer);
+  if (wsReconnectTimer) clearTimeout(wsReconnectTimer); if (wsPingTimer) clearInterval(wsPingTimer);
   if (ws) { ws.onclose = null; ws.close(); }
-
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(proto + '://' + location.host + '/ws?server=' + id);
-
-  ws.onopen = () => {
-    wsPingTimer = setInterval(() => {
-      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' }));
-    }, 20000);
-  };
-
-  ws.onmessage = ev => {
-    try {
-      const m = JSON.parse(ev.data);
-      if (m.type === 'log') addLog(m.stream, m.text);
-      else if (m.type === 'status') setRunUI(m.running);
-      else if (m.type === 'exit') { setRunUI(false); addLog('sys', 'Server stopped (code=' + m.code + ')'); }
-    } catch {}
-  };
-
-  ws.onclose = () => {
-    if (wsPingTimer) clearInterval(wsPingTimer);
-    if (currentIdx !== -1) {
-      wsReconnectTimer = setTimeout(() => connectWS(id), 2000);
-    }
-  };
+  ws.onopen = () => { wsPingTimer = setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' })); }, 20000); };
+  ws.onmessage = ev => { try { const m = JSON.parse(ev.data); if (m.type === 'log') addLog(m.stream, m.text); else if (m.type === 'status') setRunUI(m.running); else if (m.type === 'exit') { setRunUI(false); addLog('sys', 'Server stopped (code=' + m.code + ')'); } } catch {} };
+  ws.onclose = () => { if (wsPingTimer) clearInterval(wsPingTimer); if (currentServerId) wsReconnectTimer = setTimeout(() => connectWS(currentServerId), 2000); };
 }
-
-function addLog(stream, text) {
-  const t = document.getElementById('term');
-  const time = new Date().toLocaleTimeString('vi-VN', { hour12: false });
-  const cls = stream === 'err' ? 'e' : stream === 'sys' ? 's' : 'o';
-  const d = document.createElement('div');
-  d.innerHTML = '<span class="t">[' + time + ']</span> <span class="' + cls + '">' + esc(text) + '</span>';
-  t.appendChild(d);
-  t.scrollTop = t.scrollHeight;
-}
-function esc(s) { return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-
+function addLog(stream, text) { const t = document.getElementById('term'); const time = new Date().toLocaleTimeString('vi-VN', { hour12: false }); const cls = stream === 'err' ? 'e' : stream === 'sys' ? 's' : 'o'; const d = document.createElement('div'); d.innerHTML = '<span class="t">[' + time + ']</span> <span class="' + cls + '">' + esc(text) + '</span>'; t.appendChild(d); t.scrollTop = t.scrollHeight; }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function setRunUI(on) {
-  document.getElementById('btnStart').disabled = on;
-  document.getElementById('btnStop').disabled = !on;
-  document.getElementById('cmdInput').disabled = !on;
-  const h = state.hostings[currentIdx];
-  if (h) {
-    h.isRunning = on;
-    renderServers();
-    renderServersFull();
-    fetch('/api/auth/save', { method:'POST', headers:{'Content-Type':'application/json','x-auth-token':token}, body: JSON.stringify({hostings: state.hostings}) });
-  }
-  if (!on) {
-    if (uptimeTimer) clearInterval(uptimeTimer);
-    document.getElementById('stUptime').textContent = '0h 0m 0s';
-    document.getElementById('stMem').textContent = '0 MiB';
-  }
+  document.getElementById('btnStart').disabled = on; document.getElementById('btnStop').disabled = !on; document.getElementById('cmdInput').disabled = !on;
+  const h = currentIdx >= 0 ? state.hostings[currentIdx] : null;
+  if (h) { h.isRunning = on; renderServers(); renderServersFull(); fetch('/api/auth/save', { method:'POST', headers:{'Content-Type':'application/json','x-auth-token':token}, body: JSON.stringify({hostings: state.hostings}) }); }
+  if (!on) { if (uptimeTimer) clearInterval(uptimeTimer); document.getElementById('stUptime').textContent = '0h 0m 0s'; document.getElementById('stMem').textContent = '0 MiB'; }
 }
-
 async function startServer() {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/start', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ language: h.language, memoryMB: h.memoryMB, cpu: h.cpu / 100 }),
-  });
-  const j = await r.json();
-  if (!r.ok) return toast(j.error || 'Start failed', 'err');
-  setRunUI(true);
-  addLog('sys', 'Started pid=' + j.pid + ' mode=' + (j.docker ? 'docker' : 'host') + ' file=' + j.entry);
+  const id = currentServerId; if (!id) return;
+  const h = currentIdx >= 0 ? state.hostings[currentIdx] : null;
+  const entryInput = document.getElementById('entryInput');
+  const entry = entryInput && entryInput.value.trim() ? entryInput.value.trim() : undefined;
+  const body = h ? { language: h.language, memoryMB: h.memoryMB, cpu: h.cpu, entry } : { language: 'python', memoryMB: 256, cpu: 30, entry };
+  const r = await fetch('/api/servers/' + id + '/start', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify(body) });
+  const j = await r.json(); if (!r.ok) return toast(j.error || 'Start failed', 'err');
+  if (h) { h.entry = j.entry; document.getElementById('stEntry').textContent = j.entry; await fetch('/api/auth/save', { method:'POST', headers:{'Content-Type':'application/json','x-auth-token':token}, body: JSON.stringify({hostings: state.hostings}) }); }
+  setRunUI(true); addLog('sys', 'Started pid=' + j.pid + ' file=' + j.entry + ' cmd=' + (j.cmd || j.python || ''));
 }
-
 async function stopServer() {
-  const h = state.hostings[currentIdx];
-  if (!h) return;
-  try {
-    const r = await fetch('/api/servers/' + h.id + '/stop', {
-      method: 'POST',
-      headers: { 'x-auth-token': token }
-    });
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      toast(j.error || 'Không dừng được server', 'err');
-    }
-  } catch (e) {}
-  setRunUI(false);
-  addLog('sys', 'Đã gửi lệnh Stop');
+  const id = currentServerId; if (!id) return;
+  try { const r = await fetch('/api/servers/' + id + '/stop', { method: 'POST', headers: { 'x-auth-token': token } }); if (!r.ok) { const j = await r.json().catch(()=>({})); toast(j.error || 'Không dừng được', 'err'); } } catch {}
+  setRunUI(false); addLog('sys', 'Đã gửi lệnh Stop');
 }
-
-function pollStatus() {
+function pollStatus(idArg) {
   if (uptimeTimer) clearInterval(uptimeTimer);
   uptimeTimer = setInterval(async () => {
-    if (currentIdx === -1) return;
-    const h = state.hostings[currentIdx];
-    const r = await fetch('/api/servers/' + h.id + '/status', { headers: { 'x-auth-token': token } });
+    const id = idArg || currentServerId; if (!id) return;
+    const r = await fetch('/api/servers/' + id + '/status', { headers: { 'x-auth-token': token } });
     const j = await r.json();
     const hrs = Math.floor(j.uptime / 3600), mins = Math.floor((j.uptime % 3600) / 60), secs = j.uptime % 60;
     document.getElementById('stUptime').textContent = hrs + 'h ' + mins + 'm ' + secs + 's';
@@ -1562,217 +1269,292 @@ function pollStatus() {
     document.getElementById('stDisk').textContent = (j.diskMB || 0) + ' MiB';
   }, 1000);
 }
-
-async function loadNetwork() {
-  const h = state.hostings[currentIdx]; if (!h) return;
-  const r = await fetch('/api/servers/' + h.id + '/network', { headers: { 'x-auth-token': token } });
-  const j = await r.json();
-  document.getElementById('netHost').textContent = j.host;
-  document.getElementById('netPort').textContent = j.port;
-  document.getElementById('netProto').textContent = j.protocol;
-}
-
-async function refreshFiles() {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/files', { headers: { 'x-auth-token': token } });
+async function loadNetwork(idArg) { const id = idArg || currentServerId; if (!id) return; const r = await fetch('/api/servers/' + id + '/network', { headers: { 'x-auth-token': token } }); const j = await r.json(); document.getElementById('netHost').textContent = j.host; document.getElementById('netPort').textContent = j.port; document.getElementById('netProto').textContent = j.protocol; }
+async function refreshFiles(idArg) {
+  const id = idArg || currentServerId;
+  const r = await fetch('/api/servers/' + id + '/files', { headers: { 'x-auth-token': token } });
   const files = await r.json();
   const tb = document.getElementById('fileBody');
-  if (!files.length) { tb.innerHTML = '<tr><td colspan="2" style="text-align:center;color:var(--text-faint);padding:28px;font-style:italic;">📭 Empty</td></tr>'; return; }
-  tb.innerHTML = files.map(f => {
-    const icon = f.name.endsWith('.py') ? '🐍' : f.name.endsWith('.js') ? '🟩' : f.name.endsWith('.zip') ? '📦' : f.isDir ? '📁' : '📄';
-    return '<tr><td><a class="file-link" onclick="openEdit(\\'' + f.name + '\\')"><span>' + icon + '</span>' + f.name + '</a></td><td style="text-align:right;"><span class="file-menu-btn" onclick="showMenu(event, \\'' + f.name + '\\', this)">···</span></td></tr>';
-  }).join('');
+  if (!files.length) { tb.innerHTML = '<tr><td colspan="2" style="text-align:center;color:#6e7681;padding:20px;">Empty</td></tr>'; return; }
+  tb.innerHTML = files.map(f => { const icon = f.name.endsWith('.py') ? '🐍' : f.name.endsWith('.js') ? '🟩' : f.name.endsWith('.zip') ? '📦' : f.isDir ? '📁' : '📄'; return '<tr><td><a class="file-link" onclick="openEdit(\\'' + f.name + '\\')"><span style="margin-right:8px;">' + icon + '</span>' + f.name + '</a></td><td style="text-align:right;"><span class="file-menu-btn" onclick="showMenu(event, \\'' + f.name + '\\', this)">···</span></td></tr>'; }).join('');
 }
-
 function showMenu(e, name, btn) {
-  e.stopPropagation();
-  selFile = name;
+  e.stopPropagation(); selFile = name;
   const m = document.getElementById('fileMenu');
-  document.getElementById('unzipBtn').style.display = name.endsWith('.zip') ? 'flex' : 'none';
-
+  document.getElementById('unzipBtn').style.display = name.endsWith('.zip') ? 'block' : 'none';
   m.classList.add('show');
-  const rect = btn.getBoundingClientRect();
-  const menuW = m.offsetWidth || 140;
-  const menuH = m.offsetHeight || 160;
-
-  let top = rect.bottom + 4;
-  let left = rect.right - menuW;
+  const rect = btn.getBoundingClientRect(); const menuW = m.offsetWidth || 130; const menuH = m.offsetHeight || 130;
+  let top = rect.bottom + 4; let left = rect.right - menuW;
   if (top + menuH > window.innerHeight - 8) top = rect.top - menuH - 4;
   if (left < 8) left = 8;
-
-  m.style.top = top + 'px';
-  m.style.left = left + 'px';
+  m.style.top = top + 'px'; m.style.left = left + 'px';
 }
-document.addEventListener('click', e => {
-  const m = document.getElementById('fileMenu');
-  if (m && !m.contains(e.target)) m.classList.remove('show');
-});
-window.addEventListener('resize', () => {
-  const m = document.getElementById('fileMenu');
-  if (m) m.classList.remove('show');
-});
-document.getElementById('tab-files').addEventListener('scroll', () => {
-  const m = document.getElementById('fileMenu');
-  if (m) m.classList.remove('show');
-});
-
-function editSelectedFile() {
-  const m = document.getElementById('fileMenu');
-  if (m) m.classList.remove('show');
-  if (selFile) openEdit(selFile);
-}
-async function renameSelectedFile() {
-  const m = document.getElementById('fileMenu');
-  if (m) m.classList.remove('show');
-  if (!selFile) return;
-  const n = prompt('Tên mới:', selFile); if (!n || n === selFile) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/rename', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ from: selFile, to: n }),
-  });
-  refreshFiles(); toast('Đã đổi tên', 'ok');
-}
-async function deleteSelectedFile() {
-  const m = document.getElementById('fileMenu');
-  if (m) m.classList.remove('show');
-  if (!selFile || !confirm('Xóa ' + selFile + '?')) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/files/' + selFile, { method: 'DELETE', headers: { 'x-auth-token': token } });
-  refreshFiles(); toast('Đã xóa', 'ok');
-}
-async function unzipSelectedFile() {
-  const m = document.getElementById('fileMenu');
-  if (m) m.classList.remove('show');
-  if (!selFile) return;
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/unzip/' + selFile, { method: 'POST', headers: { 'x-auth-token': token } });
-  const j = await r.json();
-  if (!r.ok) return toast(j.error, 'err');
-  refreshFiles(); toast('Đã giải nén ' + j.count + ' file', 'ok');
-}
-
-async function mkDir() {
-  const n = prompt('Tên thư mục:'); if (!n) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/mkdir', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ name: n }),
-  });
-  refreshFiles(); toast('Đã tạo thư mục', 'ok');
-}
-async function newFile() {
-  const n = prompt('Tên file (vd: main.py):'); if (!n) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/files/' + n, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ content: '' }),
-  });
-  refreshFiles(); toast('Đã tạo ' + n, 'ok');
-}
-async function onUpload(e) {
-  const f = e.target.files[0]; if (!f) return;
-  const h = state.hostings[currentIdx];
-  const fd = new FormData(); fd.append('file', f);
-  const r = await fetch('/api/servers/' + h.id + '/upload', { method: 'POST', headers: { 'x-auth-token': token }, body: fd });
-  if (!r.ok) return toast('Upload fail', 'err');
-  refreshFiles(); toast('Uploaded: ' + f.name, 'ok');
-  e.target.value = '';
-}
-async function openEdit(name) {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/files/' + name, { headers: { 'x-auth-token': token } });
-  if (!r.ok) return toast('Lỗi đọc file', 'err');
-  editingFileName = name;
-  document.getElementById('editorName').textContent = name;
-  document.getElementById('codeArea').value = await r.text();
-  document.getElementById('editor').classList.add('show');
-}
+document.addEventListener('click', e => { const m = document.getElementById('fileMenu'); if (m && !m.contains(e.target)) m.classList.remove('show'); });
+window.addEventListener('resize', () => { const m = document.getElementById('fileMenu'); if (m) m.classList.remove('show'); });
+function editSelectedFile() { const m = document.getElementById('fileMenu'); if (m) m.classList.remove('show'); if (selFile) openEdit(selFile); }
+async function renameSelectedFile() { const m = document.getElementById('fileMenu'); if (m) m.classList.remove('show'); if (!selFile) return; const n = prompt('Tên mới:', selFile); if (!n || n === selFile) return; const id = currentServerId; await fetch('/api/servers/' + id + '/rename', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ from: selFile, to: n }) }); refreshFiles(id); toast('Đã đổi tên', 'ok'); }
+async function deleteSelectedFile() { const m = document.getElementById('fileMenu'); if (m) m.classList.remove('show'); if (!selFile || !confirm('Xóa ' + selFile + '?')) return; const id = currentServerId; await fetch('/api/servers/' + id + '/files/' + selFile, { method: 'DELETE', headers: { 'x-auth-token': token } }); refreshFiles(id); toast('Đã xóa', 'ok'); }
+async function unzipSelectedFile() { const m = document.getElementById('fileMenu'); if (m) m.classList.remove('show'); if (!selFile) return; const id = currentServerId; const r = await fetch('/api/servers/' + id + '/unzip/' + selFile, { method: 'POST', headers: { 'x-auth-token': token } }); const j = await r.json(); if (!r.ok) return toast(j.error, 'err'); refreshFiles(id); toast('Đã giải nén ' + j.count + ' file', 'ok'); }
+async function mkDir() { const n = prompt('Tên thư mục:'); if (!n) return; const id = currentServerId; await fetch('/api/servers/' + id + '/mkdir', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ name: n }) }); refreshFiles(id); toast('Đã tạo thư mục', 'ok'); }
+async function newFile() { const n = prompt('Tên file (vd: main.py):'); if (!n) return; const id = currentServerId; await fetch('/api/servers/' + id + '/files/' + n, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ content: '' }) }); refreshFiles(id); toast('Đã tạo ' + n, 'ok'); }
+async function onUpload(e) { const f = e.target.files[0]; if (!f) return; const id = currentServerId; const fd = new FormData(); fd.append('file', f); const r = await fetch('/api/servers/' + id + '/upload', { method: 'POST', headers: { 'x-auth-token': token }, body: fd }); if (!r.ok) return toast('Upload fail', 'err'); refreshFiles(id); toast('Uploaded: ' + f.name, 'ok'); e.target.value = ''; }
+async function openEdit(name) { const id = currentServerId; const r = await fetch('/api/servers/' + id + '/files/' + name, { headers: { 'x-auth-token': token } }); if (!r.ok) return toast('Lỗi đọc file', 'err'); editingFileName = name; document.getElementById('editorName').textContent = name; document.getElementById('codeArea').value = await r.text(); document.getElementById('editor').classList.add('show'); }
 function closeEditor() { document.getElementById('editor').classList.remove('show'); editingFileName = null; }
-async function saveFile() {
-  if (!editingFileName) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/files/' + editingFileName, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ content: document.getElementById('codeArea').value }),
-  });
-  toast('Đã lưu', 'ok');
-}
-
-async function loadBackups() {
-  const h = state.hostings[currentIdx]; if (!h) return;
-  const r = await fetch('/api/servers/' + h.id + '/backups', { headers: { 'x-auth-token': token } });
-  const list = await r.json();
-  const el = document.getElementById('backupList');
-  if (!list.length) { el.innerHTML = '<p class="muted">Chưa có backup.</p>'; return; }
-  el.innerHTML = list.map(b => '<div style="display:flex;justify-content:space-between;align-items:center;padding:11px 14px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:rgba(13,17,23,0.5);gap:10px;flex-wrap:wrap;"><div><strong style="color:#fff;">' + b.name + '</strong> <span class="muted">(' + (b.size/1024).toFixed(1) + ' KB)</span></div><div style="display:flex;gap:6px;"><button class="btn sm" onclick="restoreB(\\'' + b.name + '\\')">Restore</button><button class="btn red sm" onclick="deleteB(\\'' + b.name + '\\')">Delete</button></div></div>').join('');
-}
-async function makeBackup() {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/backups', { method: 'POST', headers: { 'x-auth-token': token } });
+async function saveFile() { if (!editingFileName) return; const id = currentServerId; await fetch('/api/servers/' + id + '/files/' + editingFileName, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ content: document.getElementById('codeArea').value }) }); toast('Đã lưu file', 'ok'); }
+async function loadBackups() { const id = currentServerId; if (!id) return; const r = await fetch('/api/servers/' + id + '/backups', { headers: { 'x-auth-token': token } }); const list = await r.json(); const el = document.getElementById('backupList'); if (!list.length) { el.innerHTML = '<p class="muted">Chưa có backup.</p>'; return; } el.innerHTML = list.map(b => '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid #2a3441;border-radius:10px;margin-bottom:8px;"><div><strong>' + b.name + '</strong> <span class="muted">(' + (b.size/1024).toFixed(1) + ' KB)</span></div><div style="display:flex;gap:6px;"><button onclick="restoreB(\\'' + b.name + '\\')">Restore</button><button class="red" onclick="deleteB(\\'' + b.name + '\\')">Delete</button></div></div>').join(''); }
+async function makeBackup() { const id = currentServerId; const r = await fetch('/api/servers/' + id + '/backups', { method: 'POST', headers: { 'x-auth-token': token } }); const j = await r.json(); if (!r.ok) return toast(j.error, 'err'); toast('Backup xong: ' + j.name, 'ok'); loadBackups(); }
+async function restoreB(name) { const id = currentServerId; const r = await fetch('/api/servers/' + id + '/backups/' + name + '/restore', { method: 'POST', headers: { 'x-auth-token': token } }); if (r.ok) toast('Đã restore', 'ok'); else toast('Lỗi restore', 'err'); }
+async function deleteB(name) { const id = currentServerId; await fetch('/api/servers/' + id + '/backups/' + name, { method: 'DELETE', headers: { 'x-auth-token': token } }); loadBackups(); }
+function onCmd(e) { if (e.key !== 'Enter') return; const inp = e.target; const cmd = inp.value.trim(); if (!cmd) return; inp.value = ''; if (cmd === 'clear') { document.getElementById('term').innerHTML = ''; return; } const id = currentServerId; fetch('/api/servers/' + id + '/stdin', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ line: cmd }) }); addLog('sys', '➜ ' + cmd); }
+async function pipInstall() {
+  const id = currentServerId; if (!id) return;
+  const pkg = document.getElementById('pipInput').value.trim();
+  if (!pkg) return toast('Nhập tên thư viện', 'err');
+  toast('Đang cài ' + pkg + ', đợi chút...', 'ok');
+  addLog('sys', 'pip install ' + pkg + ' ...');
+  const r = await fetch('/api/servers/' + id + '/pip', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ package: pkg }) });
   const j = await r.json();
-  if (!r.ok) return toast(j.error, 'err');
-  toast('Backup xong: ' + j.name, 'ok'); loadBackups();
+  if (!r.ok) { addLog('err', j.error + ': ' + (j.log || '')); return toast(j.error, 'err'); }
+  addLog('sys', 'pip done: ' + pkg);
+  toast('Cài xong: ' + pkg, 'ok');
 }
-async function restoreB(name) {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/backups/' + name + '/restore', { method: 'POST', headers: { 'x-auth-token': token } });
-  if (r.ok) toast('Đã restore', 'ok'); else toast('Lỗi restore', 'err');
+async function pipRequirements() {
+  const id = currentServerId; if (!id) return;
+  toast('Đang cài requirements.txt...', 'ok');
+  addLog('sys', 'pip install -r requirements.txt ...');
+  const r = await fetch('/api/servers/' + id + '/pip', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, body: JSON.stringify({ requirements: true }) });
+  const j = await r.json();
+  if (!r.ok) { addLog('err', j.error + ': ' + (j.log || '')); return toast(j.error, 'err'); }
+  addLog('sys', 'pip requirements done');
+  toast('Cài xong requirements.txt', 'ok');
 }
-async function deleteB(name) {
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/backups/' + name, { method: 'DELETE', headers: { 'x-auth-token': token } });
-  loadBackups();
-}
-
-function onCmd(e) {
-  if (e.key !== 'Enter') return;
-  const inp = e.target;
-  const cmd = inp.value.trim(); if (!cmd) return;
-  inp.value = '';
-  if (cmd === 'clear') { document.getElementById('term').innerHTML = ''; return; }
-  const h = state.hostings[currentIdx];
-  fetch('/api/servers/' + h.id + '/stdin', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ line: cmd }),
-  });
-  addLog('sys', '➜ ' + cmd);
-}
-
 let toastTimer;
-function toast(msg, type) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.className = 'toast show ' + (type || 'ok');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
+function toast(msg, type) { const el = document.getElementById('toast'); el.textContent = msg; el.className = 'toast show ' + (type || 'ok'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 3000); }
+(async function boot() { if (token) { try { const ok = await loadMe(); if (ok) { document.getElementById('authScreen').classList.add('hidden'); document.getElementById('app').classList.remove('hidden'); showPage('dashboard'); return; } } catch {} logout(); } })();
+</script>
+</body>
+</html>`;
+
+// ============================================================
+//  HTML ADMIN
+// ============================================================
+const ADMIN_HTML = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Duy Phúc Hosting — Admin Panel</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  body{font-family:'Inter',system-ui,sans-serif;background:#070a10;color:#e6edf3;min-height:100vh;font-size:14px;
+    background-image:radial-gradient(1000px 500px at 10% -10%,rgba(251,191,36,0.12),transparent 60%),
+                     radial-gradient(900px 500px at 100% 0%,rgba(248,81,73,0.1),transparent 60%);}
+  .wrap{max-width:1300px;margin:0 auto;padding:30px 24px;}
+  .topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:26px;flex-wrap:wrap;gap:12px;}
+  .topbar h1{font-size:24px;font-weight:800;letter-spacing:-0.5px;color:#fbbf24;}
+  .topbar p{color:#8b949e;font-size:13px;margin-top:4px;}
+  .back{background:#1f2937;color:#e5e7eb;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;font-size:13px;border:1px solid #374151;}
+  .back:hover{background:#374151;}
+  .card{background:rgba(15,20,28,0.75);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:22px;margin-bottom:20px;}
+  .card h2{font-size:16px;font-weight:700;margin-bottom:14px;color:#fff;}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;}
+  @media (max-width:800px){.stats{grid-template-columns:repeat(2,1fr);}}
+  .stat{background:rgba(10,15,23,0.8);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;}
+  .stat .lbl{color:#8b949e;font-size:11px;text-transform:uppercase;letter-spacing:0.6px;font-weight:600;}
+  .stat .val{color:#fff;font-weight:800;font-size:22px;margin-top:6px;}
+  .row{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border:1px solid rgba(255,255,255,0.08);border-radius:12px;margin-bottom:8px;background:rgba(10,15,23,0.6);cursor:pointer;transition:.15s;}
+  .row:hover{border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.06);}
+  .btn{padding:7px 12px;border-radius:8px;border:none;font-weight:600;font-size:12px;cursor:pointer;color:#fff;transition:.15s;}
+  .btn:hover{filter:brightness(1.15);}
+  .btn.blue{background:#1f6feb;}
+  .btn.red{background:#da3633;}
+  .btn.gray{background:#21262d;color:#c9d1d9;border:1px solid rgba(255,255,255,0.1);}
+  .btn.amber{background:#b45309;}
+  .badge{font-size:10px;padding:2px 8px;border-radius:20px;font-weight:700;margin-left:6px;}
+  .badge.on{background:rgba(63,185,80,0.15);color:#3fb950;border:1px solid rgba(63,185,80,0.4);}
+  .badge.off{background:rgba(139,148,158,0.12);color:#8b949e;border:1px solid rgba(255,255,255,0.1);}
+  .badge.admin{background:rgba(251,191,36,0.15);color:#fbbf24;border:1px solid rgba(251,191,36,0.4);}
+  .muted{color:#8b949e;font-size:12px;}
+  .srv-card{background:rgba(10,15,23,0.72);border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:16px 18px;margin-bottom:10px;position:relative;}
+  .srv-card::after{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:#fbbf24;border-radius:3px 0 0 3px;}
+  .srv-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;}
+  .srv-name{font-weight:700;font-size:15px;}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:7px;}
+  .dot.on{background:#3fb950;box-shadow:0 0 8px #3fb950;}
+  .dot.off{background:#484f58;}
+  .toast{position:fixed;bottom:24px;right:24px;background:#121922;border:1px solid #2a3441;border-left:4px solid #58a6ff;padding:14px 20px;border-radius:10px;display:none;z-index:9999;color:#fff;font-size:13px;}
+  .toast.show{display:block;}
+  .toast.ok{border-left-color:#3fb950;} .toast.err{border-left-color:#f85149;}
+
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,0.78);backdrop-filter:blur(6px);display:none;justify-content:center;align-items:center;z-index:1000;padding:14px;}
+  .modal.show{display:flex;}
+  .modal-box{background:#0a0f17;border:1px solid rgba(255,255,255,0.1);border-radius:18px;width:100%;max-width:860px;max-height:88vh;overflow-y:auto;padding:24px;box-shadow:0 30px 80px rgba(0,0,0,0.8);}
+  .modal-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:10px;flex-wrap:wrap;}
+  .modal-header h3{font-size:19px;font-weight:800;color:#fbbf24;}
+  .close-btn{background:#21262d;color:#fff;border:1px solid rgba(255,255,255,0.15);padding:8px 14px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;}
+  .close-btn:hover{background:#30363d;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div>
+      <h1>🛡️ Duy Phúc Hosting — Admin Panel</h1>
+      <p>Quản trị toàn bộ người dùng & server trên hệ thống</p>
+    </div>
+    <a href="/" class="back">← Về trang chủ</a>
+  </div>
+  <div id="content"><p class="muted">Đang tải dữ liệu...</p></div>
+</div>
+
+<div class="modal" id="userModal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <h3 id="umTitle">Server của tài khoản</h3>
+      <button class="close-btn" onclick="closeUserModal()">Đóng</button>
+    </div>
+    <div id="umContent"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const token = localStorage.getItem('wb_token') || '';
+let state = {};
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    ...opts,
+    headers: { 'Content-Type': 'application/json', 'x-auth-token': token, ...(opts.headers || {}) }
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Lỗi API');
+  return j;
 }
 
-(async function boot() {
-  if (token) {
-    try {
-      const r = await fetch('/api/auth/me', { headers: { 'x-auth-token': token } });
-      if (r.ok) {
-        const j = await r.json();
-        state.coins = j.coins; state.hostings = j.hostings || [];
-        document.getElementById('coinDisplay').textContent = state.coins + ' xu';
-        document.getElementById('authScreen').classList.add('hidden');
-        document.getElementById('app').classList.remove('hidden');
-        document.getElementById('avatar').textContent = j.username[0].toUpperCase();
-        showPage('dashboard');
-        return;
-      }
-    } catch {}
-    logout();
+async function loadAll() {
+  if (!token) { document.getElementById('content').innerHTML = '<p class="muted">Chưa đăng nhập. Hãy đăng nhập trang chủ trước.</p>'; return; }
+  try {
+    const j = await api('/api/admin/overview');
+    state = j;
+    render(j);
+  } catch (e) {
+    document.getElementById('content').innerHTML = '<div class="card"><h2>⛔ Không có quyền</h2><p class="muted">' + e.message + '</p><p class="muted" style="margin-top:10px;">Chỉ tài khoản admin mới truy cập được.</p></div>';
   }
-})();
+}
+
+function render(j) {
+  const usersHtml = j.users.length ? j.users.map(u =>
+    '<div class="row" onclick="viewUserServers(\\'' + u.username + '\\')">' +
+      '<div><strong>' + u.username + '</strong>' + (u.isAdmin ? '<span class="badge admin">ADMIN</span>' : '') +
+      ' <span class="muted">· ' + u.coins + ' xu · ' + u.servers + ' server</span></div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;" onclick="event.stopPropagation()">' +
+        '<button class="btn amber" onclick="addCoins(\\'' + u.username + '\\', 10)">+10 xu</button>' +
+        '<button class="btn amber" onclick="addCoins(\\'' + u.username + '\\', 50)">+50 xu</button>' +
+        '<button class="btn gray" onclick="addCoins(\\'' + u.username + '\\', 100)">+100 xu</button>' +
+        '<button class="btn blue" onclick="viewUserServers(\\'' + u.username + '\\')">Xem server</button>' +
+        '<button class="btn red" onclick="delUser(\\'' + u.username + '\\')">Xóa user</button>' +
+      '</div>' +
+    '</div>'
+  ).join('') : '<p class="muted">Chưa có user.</p>';
+
+  const srvsHtml = j.servers.length ? j.servers.map(s =>
+    '<div class="srv-card">' +
+      '<div class="srv-top">' +
+        '<div class="srv-name"><span class="dot ' + (s.isRunning?'on':'off') + '"></span>' + s.name + ' <span class="muted">(' + s.language + ')</span></div>' +
+        '<div class="badge ' + (s.isRunning?'on':'off') + '">' + (s.isRunning?'ONLINE':'OFFLINE') + '</div>' +
+      '</div>' +
+      '<div class="muted">Chủ: <b style="color:#fbbf24;">' + s.owner + '</b> · ID: ' + s.id + ' · CPU ' + s.cpu + '% · RAM ' + s.memory + ' · Disk ' + s.storage + ' · Gói ' + s.plan + ' xu</div>' +
+      '<div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">' +
+        '<button class="btn blue" onclick="ctrl(\\'' + s.id + '\\', \\'start\\')">▶ Start</button>' +
+        '<button class="btn red" onclick="ctrl(\\'' + s.id + '\\', \\'stop\\')">⏹ Stop</button>' +
+        '<button class="btn gray" onclick="delServer(\\'' + s.id + '\\')">🗑 Xóa server</button>' +
+      '</div>' +
+    '</div>'
+  ).join('') : '<p class="muted">Chưa có server nào.</p>';
+
+  document.getElementById('content').innerHTML =
+    '<div class="card"><h2>📊 Thống kê toàn hệ thống</h2>' +
+    '<div class="stats">' +
+      '<div class="stat"><div class="lbl">Tổng users</div><div class="val">' + j.totalUsers + '</div></div>' +
+      '<div class="stat"><div class="lbl">Tổng server</div><div class="val">' + j.totalServers + '</div></div>' +
+      '<div class="stat"><div class="lbl">Đang chạy</div><div class="val" style="color:#3fb950;">' + j.totalRunning + '</div></div>' +
+      '<div class="stat"><div class="lbl">Tổng xu</div><div class="val" style="color:#fbbf24;">' + j.totalCoins + '</div></div>' +
+    '</div></div>' +
+    '<div class="card"><h2>👤 Danh sách người dùng <span class="muted" style="font-weight:400;">(bấm vào tài khoản để xem server)</span></h2>' + usersHtml + '</div>' +
+    '<div class="card"><h2>🖥️ Tất cả server (' + j.servers.length + ')</h2>' + srvsHtml + '</div>';
+}
+
+function viewUserServers(username) {
+  const u = (state.users || []).find(x => x.username === username);
+  const servers = (state.servers || []).filter(s => s.owner === username);
+  document.getElementById('umTitle').textContent = '🖥️ Server của ' + username + ' (' + servers.length + ')';
+  let html = '';
+  if (u) {
+    html += '<div class="muted" style="margin-bottom:14px;">Tổng xu: <b style="color:#fbbf24;">' + u.coins + '</b> · Tổng server: <b>' + u.servers + '</b>' + (u.isAdmin ? ' · <span class="badge admin">ADMIN</span>' : '') + '</div>';
+  }
+  if (!servers.length) {
+    html += '<p class="muted">Tài khoản này chưa có server nào.</p>';
+  } else {
+    html += servers.map(s =>
+      '<div class="srv-card">' +
+        '<div class="srv-top">' +
+          '<div class="srv-name"><span class="dot ' + (s.isRunning?'on':'off') + '"></span>' + s.name + ' <span class="muted">(' + s.language + ')</span></div>' +
+          '<div class="badge ' + (s.isRunning?'on':'off') + '">' + (s.isRunning?'ONLINE':'OFFLINE') + '</div>' +
+        '</div>' +
+        '<div class="muted">ID: ' + s.id + ' · CPU ' + s.cpu + '% · RAM ' + s.memory + ' · Disk ' + s.storage + ' · Gói ' + s.plan + ' xu</div>' +
+        '<div class="muted" style="margin-top:6px;">⏳ Hạn: ' + new Date(s.expiresAt).toLocaleString('vi-VN') + '</div>' +
+        '<div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<button class="btn blue" onclick="ctrl(\\'' + s.id + '\\', \\'start\\')">▶ Start</button>' +
+          '<button class="btn red" onclick="ctrl(\\'' + s.id + '\\', \\'stop\\')">⏹ Stop</button>' +
+          '<button class="btn gray" onclick="delServer(\\'' + s.id + '\\')">🗑 Xóa server</button>' +
+        '</div>' +
+      '</div>'
+    ).join('');
+  }
+  document.getElementById('umContent').innerHTML = html;
+  document.getElementById('userModal').classList.add('show');
+}
+
+function closeUserModal() {
+  document.getElementById('userModal').classList.remove('show');
+}
+
+async function addCoins(uname, amount) {
+  try { await api('/api/admin/users/' + encodeURIComponent(uname) + '/coins', { method: 'POST', body: JSON.stringify({ amount }) }); toast('Đã cộng ' + amount + ' xu cho ' + uname, 'ok'); loadAll(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function delUser(uname) {
+  if (!confirm('Xóa user ' + uname + ' và tất cả server?')) return;
+  try { await api('/api/admin/users/' + encodeURIComponent(uname), { method: 'DELETE' }); toast('Đã xóa ' + uname, 'ok'); loadAll(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function delServer(id) {
+  if (!confirm('Xóa server ' + id + '?')) return;
+  try { await api('/api/admin/servers/' + id, { method: 'DELETE' }); toast('Đã xóa server ' + id, 'ok'); loadAll(); closeUserModal(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function ctrl(id, action) {
+  try {
+    await api('/api/servers/' + id + '/' + action, { method: 'POST', body: JSON.stringify({ language: 'python', memoryMB: 256, cpu: 30 }) });
+    toast('Đã ' + action + ' server ' + id, 'ok'); loadAll(); closeUserModal();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+let tt;
+function toast(msg, type) { const el = document.getElementById('toast'); el.textContent = msg; el.className = 'toast show ' + (type || 'ok'); clearTimeout(tt); tt = setTimeout(() => el.classList.remove('show'), 3000); }
+
+loadAll();
 </script>
 </body>
 </html>`;
 
 server.listen(PORT, () => {
-  console.log(`\n✅ WISPBYTE-STYLE HOSTING — http://localhost:${PORT}`);
-  console.log(`   Python: ${PY || '❌ NOT FOUND'} | Node: ${NODE_BIN} | Docker: ${DOCKER}`);
+  console.log(`\n⚡ DUY PHÚC HOSTING — http://localhost:${PORT}`);
+  console.log(`   Admin Panel: http://localhost:${PORT}/admin`);
+  console.log(`   Python: ${PY || '❌ NOT FOUND'} | Version: ${PY_VERSION || 'n/a'} | Node: ${NODE_BIN} | Docker: ${DOCKER}`);
   console.log(`   Servers: ${SERVERS_DIR}\n`);
-  if (!PY) console.log('⚠️  Không tìm thấy Python. Cài Python 3 rồi chạy lại.\n');
+  if (!PY) console.log('⚠️  Không tìm thấy Python. Cài Python 3.12+ rồi chạy lại.\n');
 });
